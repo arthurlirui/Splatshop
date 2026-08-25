@@ -1712,6 +1712,7 @@ void SplatEditor::initCudaProgram(){
 		{&prog_lines,                "./src/render/lines.cu"},
 		{&prog_helpers,              "./src/render/helpers.cu"},
 		{&prog_skinning,             "./src/motion/skinning.cu"},
+		{&prog_beautify,             "./src/beautify/beautify_kernels.cu"},
 		// {&prog_dbg,                  "./src/GPUSorting/RadixSort.cu"},
 	};
 
@@ -1903,6 +1904,7 @@ void SplatEditor::drawGUI() {
 		makeK4aPreviewGUI();
 		makeK4aRecordGUI();
 		makeK4aTransformGUI();
+		makeBeautifyPanel();
 
 		// { // PROTOTYPING / DEBUG: Toggle between 3DGS and perspective correct scenes and rendering
 
@@ -2518,6 +2520,7 @@ int32_t SplatEditor::getNumDeletedSplats(){
 #include "gui/motion.h"
 #include "gui/pointcloud.h"
 #include "gui/remesh.h"
+#include "gui/beautify.h"
 #include "gui/pointcloud_ba.h"
 #include "gui/orbbec.h"
 #include "gui/orbbec_preview.h"

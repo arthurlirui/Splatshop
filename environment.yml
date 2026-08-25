@@ -1,25 +1,30 @@
-# Conda environment for the Splatshop remote control API (Python frontend).
+# Conda environment for Splatshop (remote API + auxiliary tools).
 #
 # Create:    conda env create -f environment.yml
-# Activate:  conda activate splat-remote
+# Activate:  conda activate splatshop
 # Update:    conda env update -f environment.yml --prune
 #
-# This only covers the Python HTTP server (remote_api/). The C++ Splatshop
-# binary is built separately via CMake and is independent of this environment.
+# This only covers the Python-side tooling. The C++ Splatshop editor binary is
+# built separately via CMake and is independent of this environment.
 #
-# Run the server after activating:
+# Quick start after activation:
 #     uvicorn remote_api.server:app --host 0.0.0.0 --port 8080
 
-name: splat-remote
+name: splatshop
 channels:
   - conda-forge
+  - pytorch
 dependencies:
   - python=3.11
-  # Web framework
+  # ---- Remote control API --------------------------------------------
   - fastapi>=0.110
   - pydantic>=2.6
   - uvicorn>=0.27
-  # Standard server extras (uvloop/httpx for better perf on non-Windows)
   - pip
   - pip:
       - "uvicorn[standard]>=0.27"
+  # ---- 4DGS export tool (tools/export_4dgs_torchscript.py) -----------
+  # Uncomment these if you need to convert 4DGaussians checkpoints:
+  # - numpy
+  # - pytorch>=2.0
+  # - pytorch-cuda=12.4

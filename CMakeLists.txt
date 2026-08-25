@@ -36,6 +36,7 @@ file(GLOB SplatEditor_SOURCES CONFIGURE_DEPENDS
 	src/writer/*.*
 	src/camera/*.*
 	src/calibration/*.*
+	src/beautify/*.*
 	include/*.*
 )
 

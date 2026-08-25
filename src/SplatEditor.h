@@ -68,6 +68,9 @@
 #include "motion/Timeline.h"
 #include "motion/RiggedHumanController.h"
 
+#include "beautify/BeautifyTypes.h"
+#include "beautify/BeautifyController.h"
+
 struct Action;
 struct InputAction;
 
@@ -270,6 +273,7 @@ struct SplatEditor{
 	CudaModularProgram* prog_lines = nullptr;
 	CudaModularProgram* prog_helpers = nullptr;
 	CudaModularProgram* prog_skinning = nullptr; // motion: per-frame LBS skinning + blendshape kernel
+	CudaModularProgram* prog_beautify = nullptr;  // beautify: segmental proportional deformation kernel
 
 	OpenVRHelper* ovr = nullptr;
 	View viewLeft;
@@ -365,6 +369,10 @@ struct SplatEditor{
 	// added once skinned human nodes are introduced.)
 	motion::Timeline timeline;
 	motion::RiggedHumanController rigController;
+
+	// ---- Beautify module state ---------------------------------
+	beautify::DeformationParams beautifyParams;
+	beautify::BeautifyController::Snapshot beautifyPreviewSnap;
 
 	// This is prepared at the start of the frame and provides most properties for CUDA kernels
 	CommonLaunchArgs launchArgs;
@@ -480,7 +488,8 @@ struct SplatEditor{
 	int  k4aDepthColormap = 0;             // 0=Turbo 1=Jet 2=Gray 3=Inferno
 	float k4aDepthMaxMeters = 4.0f;        // max distance for depth normalization
 	bool k4aShowIr = false;                // show IR stream in preview
-#endif
+	#endif
+		bool showBeautifyPanel = false;       // beautify: segmental proportional deformation panel
 	bool openContextMenu = false;
 
 		bool showInset = false;
@@ -649,6 +658,7 @@ struct SplatEditor{
 	void makeK4aPreviewGUI();
 	void makeK4aRecordGUI();
 	void makeK4aTransformGUI();
+	void makeBeautifyPanel();             // beautify: segmental proportional deformation
 
 	// Point-cloud density optimization. Voxel-grid downsampling: collapses every
 	// occupied voxel of edge length voxelSize to its centroid, producing a new

@@ -122,6 +122,12 @@ void SplatEditor::makeMenubar(){
 		}
 		endHighlightButtonIf();
 
+		startHighlightButtonIf(editor->settings.showBeautifyPanel);
+		if(ImGui::Button("Beautify")){
+			editor->settings.showBeautifyPanel = !editor->settings.showBeautifyPanel;
+		}
+		endHighlightButtonIf();
+
 #ifdef SPLATSHOP_HAS_ORBBEC
 		startHighlightButtonIf(editor->settings.showOrbbec);
 		if(ImGui::Button("Orbbec")){
