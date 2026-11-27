@@ -67,6 +67,8 @@
 #include "motion/MotionController.h"
 #include "motion/Timeline.h"
 #include "motion/RiggedHumanController.h"
+#include "motion/SequencePlayer.h"
+#include "./scene/SNSplatsSequence.h"
 
 struct Action;
 struct InputAction;
@@ -366,6 +368,9 @@ struct SplatEditor{
 	motion::Timeline timeline;
 	motion::RiggedHumanController rigController;
 
+	// 高斯泼溅序列回放播放器：按目标 FPS 推进 SNSplatsSequence 节点的帧索引。
+	motion::SequencePlayer seqPlayer;
+
 	// This is prepared at the start of the frame and provides most properties for CUDA kernels
 	CommonLaunchArgs launchArgs;
 
@@ -447,6 +452,8 @@ struct SplatEditor{
 	float remeshVoxelSize = 0.05f;        // current voxel size h for downsampling (meters)
 	bool showPointCloudBA = false;        // GPU bundle-adjustment-style point-cloud refinement panel
 	bool show4DGSImportDialog = false;    // 4DGS bundle import (canonical.ply + deformation_model.pt)
+	bool showSplatsSequenceImportDialog = false; // 高斯泼溅序列导入（目录或 glob 模式）
+	bool seqNaturalSort = true;                  // 导入时按自然排序（frame_2 先于 frame_10）
 #ifdef SPLATSHOP_HAS_ORBBEC
 	bool showOrbbec = false;              // Orbbec RGBD camera control panel
 	bool showOrbbecPreview = false;       // Orbbec RGBD live preview panel

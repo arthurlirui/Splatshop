@@ -286,6 +286,129 @@ void SplatEditor::makeMotionGUI(){
 
 			ImGui::Separator();
 
+			// --- Splats Sequence Playback -----------------------------------
+			// Load a filename-sorted set of Gaussian-splatting models (.ply) into a
+			// single static splat scene node, replacing splat data frame-by-frame
+			// to play back a "dynamic motion"-like sequence. The node transform is
+			// preserved across frames; frame advance runs at a user-supplied FPS.
+			if(ImGui::CollapsingHeader("Splats Sequence Playback", ImGuiTreeNodeFlags_DefaultOpen)){
+
+				// Import dialog: enter a directory or glob (e.g. D:/captures/frame_*.ply).
+				if(settings.showSplatsSequenceImportDialog){
+					ImGui::SetNextWindowSize(ImVec2(540, 160), ImGuiCond_FirstUseEver);
+					static char seqPathBuf[512] = "";
+					ImGui::OpenPopup("Import Splats Sequence##seqdlg");
+					if(ImGui::BeginPopupModal("Import Splats Sequence##seqdlg",
+						&settings.showSplatsSequenceImportDialog, ImGuiWindowFlags_NoResize)){
+
+						ImGui::TextDisabled("Directory or glob (e.g. D:/captures/frame_*.ply):");
+						ImGui::PushItemWidth(-1);
+						ImGui::InputText("##seqpath", seqPathBuf, sizeof(seqPathBuf));
+						ImGui::PopItemWidth();
+						ImGui::Checkbox("Natural sort (frame_2 before frame_10)", &settings.seqNaturalSort);
+
+						ImGui::Separator();
+						if(ImGui::Button("Import", ImVec2(120, 0))){
+							namespace fs = std::filesystem;
+							auto frames = SNSplatsSequence::discoverFrames(
+								string(seqPathBuf), settings.seqNaturalSort);
+							if(frames.empty()){
+								println("Splats sequence import: no frames matched '{}'", seqPathBuf);
+							}else{
+								auto node = make_shared<SNSplatsSequence>(
+									fs::path(seqPathBuf).filename().string() + "_seq");
+								if(node->setFrames(frames)){
+									scene.world->children.push_back(node);
+									editor->setSelectedNode(node.get());
+									Runtime::controls->focus(node->aabb.min, node->aabb.max, 1.0f);
+									println("Splats sequence import: '{}' ({} frames, frame 0: {} splats)",
+										node->name, frames.size(),
+										node->dmng.data.count);
+								}else{
+									println("Splats sequence import: failed to load first frame '{}'",
+										node->lastError);
+								}
+							}
+							settings.showSplatsSequenceImportDialog = false;
+						}
+						ImGui::SameLine();
+						if(ImGui::Button("Cancel", ImVec2(120, 0))){
+							settings.showSplatsSequenceImportDialog = false;
+						}
+						ImGui::EndPopup();
+					}
+				}
+
+				// Count sequence nodes in the scene (first one drives the UI below).
+				size_t numSeq = 0;
+				SNSplatsSequence* firstSeq = nullptr;
+				scene.forEach<SNSplatsSequence>([&](SNSplatsSequence* n) {
+					numSeq++;
+					if(!firstSeq) firstSeq = n;
+				});
+
+				if(numSeq == 0){
+					ImGui::TextDisabled("No splats sequence nodes in the scene.");
+					if(ImGui::Button("Import Splats Sequence...##seqopen")){
+						settings.showSplatsSequenceImportDialog = true;
+					}
+				}else{
+					ImGui::Text("Sequence nodes: %zu", numSeq);
+
+					auto& sp = editor->seqPlayer;
+
+					// Playback controls (bound to the editor-level player).
+					if(ImGui::Button(sp.playing ? "Pause##seq" : "Play##seq")){
+						sp.playing = !sp.playing;
+					}
+					ImGui::SameLine();
+					ImGui::Checkbox("Loop##seq", &sp.loop);
+					ImGui::SameLine();
+					if(ImGui::Button("Stop##seq")){
+						sp.stop();
+						// Reset the sequence to frame 0 so Stop = "return to start".
+						if(firstSeq && !firstSeq->framePaths.empty()){
+							sp.seek(firstSeq, 0);
+						}
+					}
+
+					// Target frame rate (user controls playback speed).
+					ImGui::SetNextItemWidth(140);
+					ImGui::InputDouble("FPS##seq", &sp.targetFps, 0.1, 1.0, "%.1f");
+					if(sp.targetFps < 0.0) sp.targetFps = 0.0;
+
+					// Frame slider: seek on drag (acts on the first sequence node).
+					if(firstSeq && !firstSeq->framePaths.empty()){
+						int last = (int)firstSeq->framePaths.size() - 1;
+						int cur = sp.currentFrame;
+						if(ImGui::SliderInt("frame##seq", &cur, 0, last)){
+							sp.seek(firstSeq, cur);
+						}
+						ImGui::Text("Current: %d / %d  (loaded frame %d, %lld splats)",
+							sp.currentFrame, last, firstSeq->currentFrame,
+							(long long)firstSeq->dmng.data.count);
+						if(!firstSeq->lastError.empty()){
+							ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
+								"last error: %s", firstSeq->lastError.c_str());
+						}
+						ImGui::TextDisabled("First frame file: %s",
+							firstSeq->framePaths.front().string().c_str());
+					}
+
+					// Show status of a separately-selected sequence node.
+					shared_ptr<SceneNode> sel = editor->getSelectedNode();
+					SNSplatsSequence* selSeq = sel ? dynamic_cast<SNSplatsSequence*>(sel.get()) : nullptr;
+					if(selSeq && selSeq != firstSeq && !selSeq->framePaths.empty()){
+						ImGui::Separator();
+						ImGui::Text("Selected: %s  (frame %d/%d)",
+							selSeq->name.c_str(), selSeq->currentFrame,
+							(int)selSeq->framePaths.size() - 1);
+					}
+				}
+			}
+
+			ImGui::Separator();
+
 			// --- Human rig controls ------------------------------------------
 		// If the selected node is a SNRiggedSplats, expose per-joint local pose
 		// sliders and ARKit 52 blendshape sliders. Otherwise offer to convert a

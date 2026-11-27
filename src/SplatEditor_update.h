@@ -47,6 +47,22 @@ void SplatEditor::update(){
 		}
 	}
 
+	// 高斯泼溅序列回放：按用户输入的目标 FPS 推进 SNSplatsSequence 节点的
+	// 帧索引，并触发整帧替换（主线程同步加载 + 一次性 HtoD 上传）。
+	// 节点的 transform 不变，满足「每帧保持和上一帧相同的位姿」。
+	{
+		static double lastSeqTime = now();
+		double curSeqTime = now();
+		double seqDt = curSeqTime - lastSeqTime;
+		lastSeqTime = curSeqTime;
+
+		scene.forEach<SNSplatsSequence>([&](SNSplatsSequence* node) {
+			if (!node->visible) return;
+			seqPlayer.update(node, seqDt);
+			node->updateFrame();
+		});
+	}
+
 	// Motion control: accumulate rigged-splat joint poses into skinning matrices
 	// and upload to device. The actual skinning kernel is dispatched in draw(),
 	// right before the per-node render launch, so deformed splats are ready for
@@ -182,6 +198,10 @@ void SplatEditor::update(){
 
 	// upload newly loaded splats
 	scene.forEach<SNSplats>([&](SNSplats* node) {
+		// 序列节点自行管理整帧替换（见 SNSplatsSequence::updateFrame），
+		// 跳过增量上传路径以免与本节点的「整帧 HtoD」语义冲突
+		// （类比 SNOrbbec / SNPointCloudBA 的跳过逻辑）。
+		if (dynamic_cast<SNSplatsSequence*>(node) != nullptr) return;
 		uploadSplats(node);
 	});
 	for(auto node : AssetLibrary::assets){
