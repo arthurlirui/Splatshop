@@ -468,6 +468,19 @@ void SplatEditor::makeOrbbecGUI(){
 			pcChanged |= ImGui::Checkbox("Use denoised depth for point cloud",
 			                             &p.pointCloudUseDenoisedDepth);
 
+			// Denoise the RAW (pre-align) iToF depth independently, then
+			// generate the point cloud via forced C2D alignment. This avoids
+			// the interpolation noise that D2C warping introduces before the
+			// main denoising pass. When enabled, takes precedence over the
+			// option above.
+			pcChanged |= ImGui::Checkbox("Use raw denoised iToF depth for point cloud",
+			                             &p.pointCloudUseRawDenoisedDepth);
+			if(p.pointCloudUseRawDenoisedDepth){
+				ImGui::Indent();
+				ImGui::TextDisabled("(denoise before align, forced C2D, native depth res)");
+				ImGui::Unindent();
+			}
+
 			if(pcChanged && cap->isStreaming()){
 				cap->applyDepthFilterParams(p);
 			}

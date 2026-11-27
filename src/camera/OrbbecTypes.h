@@ -153,6 +153,15 @@ struct CameraParams {
     bool      pointCloudUseDenoisedDepth = true;
     AlignMode pointCloudAlignMode        = AlignMode(3); // ALIGN_C2D_SW_MODE
 
+    // When true, the point cloud is generated from the RAW (pre-frame-align)
+    // iToF depth that has been denoised independently, then aligned via C2D
+    // (color→depth) so the cloud stays at the depth sensor's native resolution.
+    // This avoids the interpolation noise introduced by D2C warping the depth
+    // to color resolution before denoising. Uses separate filter instances
+    // from the main denoising path. When enabled this takes precedence over
+    // pointCloudUseDenoisedDepth.
+    bool      pointCloudUseRawDenoisedDepth = false;
+
     // --- Depth distance filter (host-side pixel clamp) ---
     // Applied in captureLoop() AFTER the SDK denoising filters, before the
     // snapshot is built. Pixels whose distance (pixel * depthScale, in mm)

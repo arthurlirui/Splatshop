@@ -80,6 +80,16 @@ struct OrbbecCapture::Impl {
     std::shared_ptr<ob::SpatialAdvancedFilter> spatialFilter;
     std::shared_ptr<ob::TemporalFilter>        temporalFilter;
 
+    // Separate denoising filter instances for the raw-iToF point-cloud path.
+    // These operate on the pre-align depth frame, independent of the main
+    // denoising filters which run on the post-align depth frame. TemporalFilter
+    // maintains inter-frame state and SpatialAdvancedFilter may cache internal
+    // data, so sharing instances between the two paths would corrupt results.
+    std::shared_ptr<ob::LutNoiseRemovalFilter> rawHwNoiseRemoval;
+    std::shared_ptr<ob::NoiseRemovalFilter>    rawNoiseRemoval;
+    std::shared_ptr<ob::SpatialAdvancedFilter> rawSpatialFilter;
+    std::shared_ptr<ob::TemporalFilter>        rawTemporalFilter;
+
     // Configuration (set before start()).
     StreamConfig  cfgColor;
     StreamConfig  cfgDepth;
@@ -386,10 +396,59 @@ bool OrbbecCapture::start() {
             impl->alignC2D->setMatchTargetResolution(true);
             impl->pointCloud = std::make_shared<ob::PointCloudFilter>();
             impl->pointCloud->setCreatePointFormat(OB_FORMAT_RGB_POINT);
+
+            // Create independent denoising filter instances for the raw-iToF
+            // point-cloud path. They share the same CameraParams as the main
+            // filters but operate on the pre-align depth frame, so they must
+            // be separate objects (TemporalFilter holds inter-frame state).
+            impl->rawHwNoiseRemoval = std::make_shared<ob::LutNoiseRemovalFilter>("");
+            {
+                OBLutNoiseRemovalFilterParams lp{};
+                int lutVal  = impl->params.hwNoiseMaxLut  >= 0 ? impl->params.hwNoiseMaxLut  : 10;
+                int diffVal = impl->params.hwNoiseMinDiff >= 0 ? impl->params.hwNoiseMinDiff : 5;
+                for (int i = 0; i < 16; ++i) lp.max_lut[i] = (uint16_t)lutVal;
+                lp.min_diff = (uint16_t)diffVal;
+                int lutW = impl->cfgDepth.width  > 0 ? impl->cfgDepth.width  : 640;
+                int lutH = impl->cfgDepth.height > 0 ? impl->cfgDepth.height : 480;
+                lp.width  = (uint16_t)std::clamp(lutW, 1, 1280);
+                lp.height = (uint16_t)std::clamp(lutH, 1, 1280);
+                try { impl->rawHwNoiseRemoval->setFilterParams(lp); } catch (...) {}
+                impl->rawHwNoiseRemoval->enable(impl->params.hwNoiseRemovalEnabled);
+            }
+            impl->rawNoiseRemoval = std::make_shared<ob::NoiseRemovalFilter>("");
+            {
+                OBNoiseRemovalFilterParams np{};
+                np.max_size  = (uint16_t)(impl->params.denoiseMaxSize  >= 0 ? impl->params.denoiseMaxSize  : 80);
+                np.disp_diff = (uint16_t)(impl->params.denoiseDispDiff >= 0 ? impl->params.denoiseDispDiff : 256);
+                try { impl->rawNoiseRemoval->setFilterParams(np); } catch (...) {}
+                impl->rawNoiseRemoval->enable(impl->params.denoiseFilterEnabled);
+            }
+            impl->rawSpatialFilter = std::make_shared<ob::SpatialAdvancedFilter>("");
+            {
+                OBSpatialAdvancedFilterParams sp{};
+                sp.alpha     = impl->params.spatialAlpha     >= 0.f ? impl->params.spatialAlpha     : 0.1f;
+                sp.radius    = (uint16_t)(impl->params.spatialRadius    >= 0   ? impl->params.spatialRadius    : 1);
+                sp.magnitude = (uint8_t)(impl->params.spatialMagnitude >= 0   ? impl->params.spatialMagnitude : 2);
+                sp.disp_diff = (uint16_t)(impl->params.spatialDispDiff >= 0   ? impl->params.spatialDispDiff : 160);
+                try { impl->rawSpatialFilter->setFilterParams(sp); } catch (...) {}
+                impl->rawSpatialFilter->enable(impl->params.spatialFilterEnabled);
+            }
+            impl->rawTemporalFilter = std::make_shared<ob::TemporalFilter>("");
+            {
+                if (impl->params.temporalWeight >= 0.f)
+                    try { impl->rawTemporalFilter->setWeight(impl->params.temporalWeight); } catch (...) {}
+                if (impl->params.temporalDiffScale >= 0.f)
+                    try { impl->rawTemporalFilter->setDiffScale(impl->params.temporalDiffScale); } catch (...) {}
+                impl->rawTemporalFilter->enable(impl->params.temporalFilterEnabled);
+            }
         } else {
             impl->align.reset();
             impl->alignC2D.reset();
             impl->pointCloud.reset();
+            impl->rawHwNoiseRemoval.reset();
+            impl->rawNoiseRemoval.reset();
+            impl->rawSpatialFilter.reset();
+            impl->rawTemporalFilter.reset();
         }
 
         // Apply current camera parameters to the now-live device.
@@ -469,6 +528,78 @@ void OrbbecCapture::captureLoop() {
             continue;
         }
         if (!frameSet) continue;
+
+        // Extract and denoise the RAW (pre-align) depth for the raw-iToF
+        // point-cloud path. This must happen BEFORE frameAlign->process()
+        // warps the depth to color resolution, so the denoising operates on
+        // the sensor's native iToF depth map without interpolation artifacts.
+        // The resulting frame is later combined with the color frame and
+        // aligned via C2D (color→depth) to preserve depth resolution.
+        std::shared_ptr<ob::Frame> rawDenoisedDepth;
+        if (impl->pointCloudEnabled && impl->params.pointCloudUseRawDenoisedDepth) {
+            auto rawDepthFrame = frameSet->getDepthFrame();
+            if (rawDepthFrame) {
+                std::shared_ptr<ob::Frame> d = rawDepthFrame;
+                // Run the raw-path denoising filters (independent instances).
+                if (impl->rawHwNoiseRemoval) {
+                    try {
+                        auto r = impl->rawHwNoiseRemoval->process(d);
+                        if (r) d = r;
+                    } catch (...) {}
+                }
+                if (impl->rawNoiseRemoval) {
+                    try {
+                        auto r = impl->rawNoiseRemoval->process(d);
+                        if (r) d = r;
+                    } catch (...) {}
+                }
+                if (impl->rawSpatialFilter) {
+                    try {
+                        auto r = impl->rawSpatialFilter->process(d);
+                        if (r) d = r;
+                    } catch (...) {}
+                }
+                if (impl->rawTemporalFilter) {
+                    try {
+                        auto r = impl->rawTemporalFilter->process(d);
+                        if (r) d = r;
+                    } catch (...) {}
+                }
+                // Host-side distance filter (same logic as the main path).
+                if (impl->params.depthDistFilterEnabled) {
+                    auto df = d->as<ob::DepthFrame>();
+                    if (df) {
+                        uint32_t dw = df->getWidth();
+                        uint32_t dh = df->getHeight();
+                        uint32_t dsz = df->getDataSize();
+                        const uint8_t* dptr = df->getData();
+                        float dscale = df->getValueScale();
+                        OBFormat dfmt = df->getFormat();
+                        if (dw > 0 && dh > 0 && dsz > 0 && dptr != nullptr && dscale > 0.f) {
+                            auto dbuf = std::make_shared<Buffer>((int64_t)dsz);
+                            std::memcpy(dbuf->data, dptr, dsz);
+                            auto* px = reinterpret_cast<uint16_t*>(dbuf->data);
+                            int64_t n = (int64_t)dsz / (int64_t)sizeof(uint16_t);
+                            float minMm = impl->params.depthDistMinMm;
+                            float maxMm = impl->params.depthDistMaxMm;
+                            for (int64_t i = 0; i < n; ++i) {
+                                float mm = (float)px[i] * dscale;
+                                if (mm < minMm || mm > maxMm) px[i] = 0;
+                            }
+                            auto dbufKeep = std::make_shared<std::shared_ptr<Buffer>>(dbuf);
+                            auto newDepth = ob::FrameFactory::createVideoFrameFromBuffer(
+                                OB_FRAME_DEPTH, dfmt, dw, dh,
+                                (uint8_t*)dbuf->data,
+                                [dbufKeep](uint8_t*) { dbufKeep->reset(); },
+                                dsz, dw * sizeof(uint16_t));
+                            newDepth->as<ob::DepthFrame>()->setValueScale(dscale);
+                            d = newDepth;
+                        }
+                    }
+                }
+                rawDenoisedDepth = d;
+            }
+        }
 
         // Apply software alignment (D2C SW / C2D SW) to the raw frameset
         // before extracting color/depth. The Align filter returns a new
@@ -707,14 +838,17 @@ void OrbbecCapture::captureLoop() {
 
         // Optional point cloud.
         //
-        // The cloud can be generated from either:
-        //   - the raw frameset (legacy D2C path), or
-        //   - a freshly assembled frameset that carries the *denoised* depth
-        //     frame produced by the filters above (params.pointCloudUseDenoisedDepth).
-        // The alignment direction is chosen by params.pointCloudAlignMode:
-        //   - D2C (OB_STREAM_COLOR): depth warped onto the color resolution.
-        //   - C2D (OB_STREAM_DEPTH): color warped onto the depth resolution,
-        //     so the cloud lives in the depth sensor's coordinate system.
+        // The cloud can be generated from one of three paths, in priority order:
+        //   1. Raw denoised iToF depth (params.pointCloudUseRawDenoisedDepth):
+        //      uses the pre-align depth that was denoised by the raw-path
+        //      filters above, always aligned via C2D (color→depth) to preserve
+        //      the depth sensor's native resolution. Avoids interpolation noise
+        //      from D2C warping.
+        //   2. Denoised post-align depth (params.pointCloudUseDenoisedDepth):
+        //      wraps the post-align denoised depth frame in a new frameset.
+        //   3. Raw frameset (legacy path): uses the frameset as-is.
+        // For paths 2 and 3 the alignment direction is chosen by
+        // params.pointCloudAlignMode (D2C or C2D).
         std::shared_ptr<RGBDFrame> pcFrame;
         auto useC2D = static_cast<OBAlignMode>(impl->params.pointCloudAlignMode)
                       == ALIGN_C2D_SW_MODE;
@@ -723,60 +857,88 @@ void OrbbecCapture::captureLoop() {
             colorFrame && depthFrame) {
             try {
                 std::shared_ptr<ob::FrameSet> pcInput = frameSet;
-                if (impl->params.pointCloudUseDenoisedDepth) {
-                    // Wrap the denoised depth buffer in a new OB_FRAME_DEPTH
-                    // video frame and assemble a fresh frameset with it + the
-                    // original color frame. The PointCloudFilter / Align then
-                    // operate on the denoised depth instead of the raw one.
-                    auto df = depthFrame->as<ob::DepthFrame>();
-                    if (df) {
-                        uint32_t dw = df->getWidth();
-                        uint32_t dh = df->getHeight();
-                        uint32_t dsz = df->getDataSize();
-                        const uint8_t* dptr = df->getData();
-                        float dscale = df->getValueScale();
-                        OBFormat dfmt = df->getFormat();
-                        if (dw > 0 && dh > 0 && dsz > 0 && dptr != nullptr) {
-                            // Copy the depth buffer into a host-owned Buffer
-                            // whose lifetime outlives the frame; the SDK frame
-                            // holds the raw pointer until it is destroyed.
-                            auto dbuf = std::make_shared<Buffer>((int64_t)dsz);
-                            std::memcpy(dbuf->data, dptr, dsz);
-                            // Keep the Buffer alive until the SDK releases the
-                            // frame via the destroy callback.
-                            auto dbufKeep = std::make_shared<std::shared_ptr<Buffer>>(dbuf);
-                            auto newDepth = ob::FrameFactory::createVideoFrameFromBuffer(
-                                OB_FRAME_DEPTH, dfmt, dw, dh,
-                                (uint8_t*)dbuf->data,
-                                [dbufKeep](uint8_t*) { dbufKeep->reset(); },
-                                dsz, dw * sizeof(uint16_t));
-                            newDepth->as<ob::DepthFrame>()->setValueScale(dscale);
 
-                            auto newSet = ob::FrameFactory::createFrameSet();
-                            newSet->pushFrame(newDepth);
-                            if (colorFrame) newSet->pushFrame(colorFrame);
-                            pcInput = newSet;
+                if (impl->params.pointCloudUseRawDenoisedDepth && rawDenoisedDepth) {
+                    // Build a frameset from the pre-align denoised raw depth
+                    // and the color frame, then always use C2D alignment so
+                    // the cloud lives at the depth sensor's native resolution.
+                    auto newSet = ob::FrameFactory::createFrameSet();
+                    newSet->pushFrame(rawDenoisedDepth);
+                    if (colorFrame) newSet->pushFrame(colorFrame);
+                    pcInput = newSet;
+
+                    auto aligned = impl->alignC2D->process(pcInput);
+                    auto pcFrameRaw = impl->pointCloud->process(aligned);
+                    if (pcFrameRaw) {
+                        uint32_t sz = pcFrameRaw->getDataSize();
+                        if (sz > 0 && pcFrameRaw->getData() != nullptr) {
+                            auto buf = std::make_shared<Buffer>((int64_t)sz);
+                            std::memcpy(buf->data, pcFrameRaw->getData(), sz);
+                            pcFrame = std::make_shared<RGBDFrame>();
+                            pcFrame->colorData   = buf;
+                            pcFrame->colorFormat = formatToInt(pcFrameRaw->getFormat());
+                            pcFrame->colorWidth  = (int)(sz / sizeof(OBColorPoint));
+                            pcFrame->colorHeight = 1;
+                            pcFrame->timestampUs = pcFrameRaw->getTimeStampUs();
+                            pcFrame->frameIndex  = pcFrameRaw->getIndex();
                         }
                     }
-                }
+                } else {
+                    if (impl->params.pointCloudUseDenoisedDepth) {
+                        // Wrap the denoised depth buffer in a new OB_FRAME_DEPTH
+                        // video frame and assemble a fresh frameset with it + the
+                        // original color frame. The PointCloudFilter / Align then
+                        // operate on the denoised depth instead of the raw one.
+                        auto df = depthFrame->as<ob::DepthFrame>();
+                        if (df) {
+                            uint32_t dw = df->getWidth();
+                            uint32_t dh = df->getHeight();
+                            uint32_t dsz = df->getDataSize();
+                            const uint8_t* dptr = df->getData();
+                            float dscale = df->getValueScale();
+                            OBFormat dfmt = df->getFormat();
+                            if (dw > 0 && dh > 0 && dsz > 0 && dptr != nullptr) {
+                                // Copy the depth buffer into a host-owned Buffer
+                                // whose lifetime outlives the frame; the SDK frame
+                                // holds the raw pointer until it is destroyed.
+                                auto dbuf = std::make_shared<Buffer>((int64_t)dsz);
+                                std::memcpy(dbuf->data, dptr, dsz);
+                                // Keep the Buffer alive until the SDK releases the
+                                // frame via the destroy callback.
+                                auto dbufKeep = std::make_shared<std::shared_ptr<Buffer>>(dbuf);
+                                auto newDepth = ob::FrameFactory::createVideoFrameFromBuffer(
+                                    OB_FRAME_DEPTH, dfmt, dw, dh,
+                                    (uint8_t*)dbuf->data,
+                                    [dbufKeep](uint8_t*) { dbufKeep->reset(); },
+                                    dsz, dw * sizeof(uint16_t));
+                                newDepth->as<ob::DepthFrame>()->setValueScale(dscale);
 
-                auto aligned = pcAlign->process(pcInput);
-                auto pcFrameRaw = impl->pointCloud->process(aligned);
-                if (pcFrameRaw) {
-                    uint32_t sz = pcFrameRaw->getDataSize();
-                    if (sz > 0 && pcFrameRaw->getData() != nullptr) {
-                        auto buf = std::make_shared<Buffer>((int64_t)sz);
-                        std::memcpy(buf->data, pcFrameRaw->getData(), sz);
-                        pcFrame = std::make_shared<RGBDFrame>();
-                        pcFrame->colorData   = buf;
-                        pcFrame->colorFormat = formatToInt(pcFrameRaw->getFormat());
-                        // OB_FORMAT_RGB_POINT uses OBColorPoint; derive the point
-                        // count from the struct size so layout changes in a future
-                        // SDK are picked up automatically.
-                        pcFrame->colorWidth  = (int)(sz / sizeof(OBColorPoint));
-                        pcFrame->colorHeight = 1;
-                        pcFrame->timestampUs = pcFrameRaw->getTimeStampUs();
-                        pcFrame->frameIndex  = pcFrameRaw->getIndex();
+                                auto newSet = ob::FrameFactory::createFrameSet();
+                                newSet->pushFrame(newDepth);
+                                if (colorFrame) newSet->pushFrame(colorFrame);
+                                pcInput = newSet;
+                            }
+                        }
+                    }
+
+                    auto aligned = pcAlign->process(pcInput);
+                    auto pcFrameRaw = impl->pointCloud->process(aligned);
+                    if (pcFrameRaw) {
+                        uint32_t sz = pcFrameRaw->getDataSize();
+                        if (sz > 0 && pcFrameRaw->getData() != nullptr) {
+                            auto buf = std::make_shared<Buffer>((int64_t)sz);
+                            std::memcpy(buf->data, pcFrameRaw->getData(), sz);
+                            pcFrame = std::make_shared<RGBDFrame>();
+                            pcFrame->colorData   = buf;
+                            pcFrame->colorFormat = formatToInt(pcFrameRaw->getFormat());
+                            // OB_FORMAT_RGB_POINT uses OBColorPoint; derive the point
+                            // count from the struct size so layout changes in a future
+                            // SDK are picked up automatically.
+                            pcFrame->colorWidth  = (int)(sz / sizeof(OBColorPoint));
+                            pcFrame->colorHeight = 1;
+                            pcFrame->timestampUs = pcFrameRaw->getTimeStampUs();
+                            pcFrame->frameIndex  = pcFrameRaw->getIndex();
+                        }
                     }
                 }
             } catch (const ob::Error& e) {
@@ -1057,6 +1219,46 @@ void OrbbecCapture::applyDepthFilterParams(const CameraParams& p) {
             try { impl->temporalFilter->setWeight(p.temporalWeight); } catch (...) {}
         if (p.temporalDiffScale >= 0.f)
             try { impl->temporalFilter->setDiffScale(p.temporalDiffScale); } catch (...) {}
+    }
+
+    // Sync the raw-iToF path's independent filter instances with the same
+    // enable states and parameters. These operate on the pre-align depth
+    // frame but are controlled by the same CameraParams fields.
+    if (impl->rawHwNoiseRemoval) impl->rawHwNoiseRemoval->enable(p.hwNoiseRemovalEnabled);
+    if (impl->rawNoiseRemoval)   impl->rawNoiseRemoval->enable(p.denoiseFilterEnabled);
+    if (impl->rawSpatialFilter)  impl->rawSpatialFilter->enable(p.spatialFilterEnabled);
+    if (impl->rawTemporalFilter) impl->rawTemporalFilter->enable(p.temporalFilterEnabled);
+    if (impl->rawHwNoiseRemoval && p.hwNoiseRemovalEnabled) {
+        OBLutNoiseRemovalFilterParams lp{};
+        int lutVal  = p.hwNoiseMaxLut  >= 0 ? p.hwNoiseMaxLut  : 10;
+        int diffVal = p.hwNoiseMinDiff >= 0 ? p.hwNoiseMinDiff : 5;
+        for (int i = 0; i < 16; ++i) lp.max_lut[i] = (uint16_t)lutVal;
+        lp.min_diff = (uint16_t)diffVal;
+        int lutW = impl->cfgDepth.width  > 0 ? impl->cfgDepth.width  : 640;
+        int lutH = impl->cfgDepth.height > 0 ? impl->cfgDepth.height : 480;
+        lp.width  = (uint16_t)std::clamp(lutW, 1, 1280);
+        lp.height = (uint16_t)std::clamp(lutH, 1, 1280);
+        try { impl->rawHwNoiseRemoval->setFilterParams(lp); } catch (...) {}
+    }
+    if (impl->rawNoiseRemoval && p.denoiseFilterEnabled) {
+        OBNoiseRemovalFilterParams np{};
+        np.max_size  = (uint16_t)(p.denoiseMaxSize  >= 0 ? p.denoiseMaxSize  : 80);
+        np.disp_diff = (uint16_t)(p.denoiseDispDiff >= 0 ? p.denoiseDispDiff : 256);
+        try { impl->rawNoiseRemoval->setFilterParams(np); } catch (...) {}
+    }
+    if (impl->rawSpatialFilter && p.spatialFilterEnabled) {
+        OBSpatialAdvancedFilterParams sp{};
+        sp.alpha     = p.spatialAlpha     >= 0.f ? p.spatialAlpha     : 0.1f;
+        sp.radius    = (uint16_t)(p.spatialRadius    >= 0   ? p.spatialRadius    : 1);
+        sp.magnitude = (uint8_t)(p.spatialMagnitude >= 0   ? p.spatialMagnitude : 2);
+        sp.disp_diff = (uint16_t)(p.spatialDispDiff >= 0   ? p.spatialDispDiff : 160);
+        try { impl->rawSpatialFilter->setFilterParams(sp); } catch (...) {}
+    }
+    if (impl->rawTemporalFilter && p.temporalFilterEnabled) {
+        if (p.temporalWeight >= 0.f)
+            try { impl->rawTemporalFilter->setWeight(p.temporalWeight); } catch (...) {}
+        if (p.temporalDiffScale >= 0.f)
+            try { impl->rawTemporalFilter->setDiffScale(p.temporalDiffScale); } catch (...) {}
     }
 }
 
