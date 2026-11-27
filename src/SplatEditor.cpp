@@ -888,7 +888,9 @@ void SplatEditor::selectAllInNode_undoable(shared_ptr<SNSplats> node){
 void SplatEditor::selectAll_undoable(){
 
 	struct UndoData{
-		vector<SNSplats*> nodes;
+		// Hold shared_ptr so the undo stack keeps nodes alive even if they are
+		// erased from the scene (merge, node-type conversion, remote delete).
+		vector<shared_ptr<SNSplats>> nodes;
 		vector<CUdeviceptr> changedmasks;
 
 		~UndoData(){
@@ -901,7 +903,7 @@ void SplatEditor::selectAll_undoable(){
 
 	shared_ptr<UndoData> undodata = make_shared<UndoData>();
 
-	scene.process<SNSplats>([&](SNSplats* node){
+	scene.process<SNSplats>([&](shared_ptr<SNSplats> node){
 
 		if(!node->visible) return;
 		if(node->locked) return;
@@ -955,7 +957,9 @@ void SplatEditor::deselectAll(){
 void SplatEditor::deselectAll_undoable(){
 
 	struct UndoData{
-		vector<SNSplats*> nodes;
+		// Hold shared_ptr so the undo stack keeps nodes alive even if they are
+		// erased from the scene (merge, node-type conversion, remote delete).
+		vector<shared_ptr<SNSplats>> nodes;
 		vector<CUdeviceptr> changedmasks;
 
 		~UndoData(){
@@ -968,7 +972,7 @@ void SplatEditor::deselectAll_undoable(){
 
 	shared_ptr<UndoData> undodata = make_shared<UndoData>();
 
-	scene.process<SNSplats>([&](SNSplats* node){
+	scene.process<SNSplats>([&](shared_ptr<SNSplats> node){
 
 		if(!node->visible) return;
 		if(node->locked) return;
@@ -1011,7 +1015,9 @@ void SplatEditor::invertSelection(){
 void SplatEditor::invertSelection_undoable(){
 	
 	struct UndoData{
-		vector<SNSplats*> nodes;
+		// Hold shared_ptr so the undo stack keeps nodes alive even if they are
+		// erased from the scene (merge, node-type conversion, remote delete).
+		vector<shared_ptr<SNSplats>> nodes;
 		vector<CUdeviceptr> selectionmasks;
 
 		~UndoData(){
@@ -1024,7 +1030,7 @@ void SplatEditor::invertSelection_undoable(){
 
 	shared_ptr<UndoData> undodata = make_shared<UndoData>();
 
-	scene.process<SNSplats>([&](SNSplats* node){
+	scene.process<SNSplats>([&](shared_ptr<SNSplats> node){
 		if(!node->visible) return;
 		if(node->locked) return;
 
@@ -1044,7 +1050,7 @@ void SplatEditor::invertSelection_undoable(){
 		.undo = [=](){
 			for(int i = 0; i < undodata->nodes.size(); i++){
 				bool inverted = false;
-				SNSplats* node = undodata->nodes[i];
+				SNSplats* node = undodata->nodes[i].get();
 				void* args[] = {&node->dmng.data, &undodata->selectionmasks[i], &inverted};
 				prog_gaussians_editing->launch("kernel_set_selection", args, node->dmng.data.count);
 			}
@@ -1052,7 +1058,7 @@ void SplatEditor::invertSelection_undoable(){
 		.redo = [=](){
 			for(int i = 0; i < undodata->nodes.size(); i++){
 				bool inverted = true;
-				SNSplats* node = undodata->nodes[i];
+				SNSplats* node = undodata->nodes[i].get();
 				void* args[] = {&node->dmng.data, &undodata->selectionmasks[i], &inverted};
 				prog_gaussians_editing->launch("kernel_set_selection", args, node->dmng.data.count);
 			}
@@ -1074,7 +1080,9 @@ void SplatEditor::deleteSelection(){
 void SplatEditor::deleteSelection_undoable(){
 	
 	struct UndoData{
-		vector<SNSplats*> nodes;
+		// Hold shared_ptr so the undo stack keeps nodes alive even if they are
+		// erased from the scene (merge, node-type conversion, remote delete).
+		vector<shared_ptr<SNSplats>> nodes;
 		vector<CUdeviceptr> deletionmasks;
 
 		~UndoData(){
@@ -1087,7 +1095,7 @@ void SplatEditor::deleteSelection_undoable(){
 
 	shared_ptr<UndoData> undodata = make_shared<UndoData>();
 	
-	scene.process<SNSplats>([&](SNSplats* node) {
+	scene.process<SNSplats>([&](shared_ptr<SNSplats> node) {
 		if (node->locked) return;
 		if (!node->visible) return;
 
@@ -1104,14 +1112,14 @@ void SplatEditor::deleteSelection_undoable(){
 	addAction({
 		.undo = [=](){
 			for(int i = 0; i < undodata->nodes.size(); i++){
-				SNSplats* node = undodata->nodes[i];
+				SNSplats* node = undodata->nodes[i].get();
 				void* args[] = {&node->dmng.data, &undodata->deletionmasks[i]};
 				prog_gaussians_editing->launch("kernel_undelete_selection", args, node->dmng.data.count);
 			}
 		},
 		.redo = [=](){
 			for(int i = 0; i < undodata->nodes.size(); i++){
-				SNSplats* node = undodata->nodes[i];
+				SNSplats* node = undodata->nodes[i].get();
 				void* deletionmask = nullptr;
 				prog_gaussians_editing->launch("kernel_delete_selection", {&node->dmng.data, &deletionmask}, node->dmng.data.count);
 			}
