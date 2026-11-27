@@ -1,8 +1,23 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SplatEditor)
+# Read the canonical version from VERSION (single source of truth).
+# Keeping the version in a standalone file lets scripts, CI, and packaging
+# tools consume it without parsing CMake.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _splatshop_version_raw
+     LIMIT_COUNT 1)
+string(STRIP "${_splatshop_version_raw}" _splatshop_version)
+
+project(SplatEditor
+    VERSION ${_splatshop_version}
+    DESCRIPTION "Splatshop — Efficiently Editing Large Gaussian Splat Models"
+    LANGUAGES CXX)
+
 set(CMAKE_CXX_STANDARD 23)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+
+# Expose the version as a compile definition so C++ code can embed it
+# (e.g. window title, about dialog, remote API /health endpoint).
+add_compile_definitions(SPLATSHOP_VERSION="${_splatshop_version}")
 
 
 # add_subdirectory(./libs/openvr-master)
