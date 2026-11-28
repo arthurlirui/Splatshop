@@ -9,7 +9,7 @@
 ```
 Splatshop/
 ├── CMakeLists.txt          — 顶层构建脚本
-├── VERSION                 — 版本号（单一来源）
+├── VERSION.txt              — 版本号（单一来源；不能叫 VERSION：会被 NVRTC 当作 C++ <version> 头）
 ├── README.md               — 项目说明 + 快速上手
 ├── LICENSE.md              — 许可证
 ├── environment.yml         — 远程 API Python conda 环境

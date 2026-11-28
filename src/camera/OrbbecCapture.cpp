@@ -97,6 +97,15 @@ struct OrbbecCapture::Impl {
     CameraParams  params;
     bool          pointCloudEnabled = false;
 
+    // Guards `params`: the main thread rewrites it at any time (GUI sliders,
+    // applyCameraParams / applyDepthFilterParams, Load Params) while the
+    // capture thread reads a per-iteration snapshot.
+    mutable std::mutex     paramsMutex;
+    // Serializes SDK filter reconfiguration (enable / setFilterParams) against
+    // the capture thread's process() calls on the same filter objects.
+    // TemporalFilter keeps inter-frame state; concurrent mutation is UB.
+    mutable std::mutex     filterMutex;
+
     // Runtime state.
     std::atomic<bool>      streaming{false};
     std::atomic<bool>      stopRequested{false};
@@ -529,6 +538,14 @@ void OrbbecCapture::captureLoop() {
         }
         if (!frameSet) continue;
 
+        // Snapshot the config for this iteration: the main thread may rewrite
+        // impl->params at any time (GUI sliders / Load Params / apply*).
+        CameraParams cfg;
+        {
+            std::lock_guard<std::mutex> lk(impl->paramsMutex);
+            cfg = impl->params;
+        }
+
         // Extract and denoise the RAW (pre-align) depth for the raw-iToF
         // point-cloud path. This must happen BEFORE frameAlign->process()
         // warps the depth to color resolution, so the denoising operates on
@@ -536,11 +553,14 @@ void OrbbecCapture::captureLoop() {
         // The resulting frame is later combined with the color frame and
         // aligned via C2D (color→depth) to preserve depth resolution.
         std::shared_ptr<ob::Frame> rawDenoisedDepth;
-        if (impl->pointCloudEnabled && impl->params.pointCloudUseRawDenoisedDepth) {
+        if (impl->pointCloudEnabled && cfg.pointCloudUseRawDenoisedDepth) {
             auto rawDepthFrame = frameSet->getDepthFrame();
             if (rawDepthFrame) {
                 std::shared_ptr<ob::Frame> d = rawDepthFrame;
                 // Run the raw-path denoising filters (independent instances).
+                // filterMutex serializes against live reconfiguration from
+                // applyDepthFilterParams() on the main thread.
+                std::lock_guard<std::mutex> filterLk(impl->filterMutex);
                 if (impl->rawHwNoiseRemoval) {
                     try {
                         auto r = impl->rawHwNoiseRemoval->process(d);
@@ -566,7 +586,7 @@ void OrbbecCapture::captureLoop() {
                     } catch (...) {}
                 }
                 // Host-side distance filter (same logic as the main path).
-                if (impl->params.depthDistFilterEnabled) {
+                if (cfg.depthDistFilterEnabled) {
                     auto df = d->as<ob::DepthFrame>();
                     if (df) {
                         uint32_t dw = df->getWidth();
@@ -580,8 +600,8 @@ void OrbbecCapture::captureLoop() {
                             std::memcpy(dbuf->data, dptr, dsz);
                             auto* px = reinterpret_cast<uint16_t*>(dbuf->data);
                             int64_t n = (int64_t)dsz / (int64_t)sizeof(uint16_t);
-                            float minMm = impl->params.depthDistMinMm;
-                            float maxMm = impl->params.depthDistMaxMm;
+                            float minMm = cfg.depthDistMinMm;
+                            float maxMm = cfg.depthDistMaxMm;
                             for (int64_t i = 0; i < n; ++i) {
                                 float mm = (float)px[i] * dscale;
                                 if (mm < minMm || mm > maxMm) px[i] = 0;
@@ -654,6 +674,9 @@ void OrbbecCapture::captureLoop() {
         // frameset can corrupt or drop the color frame. See the SDK's
         // post_processing example which processes depthFrameRaw, not frameSet.
         if (depthFrame) {
+            // filterMutex serializes the denoising pass against live
+            // reconfiguration from applyDepthFilterParams() on the main thread.
+            std::lock_guard<std::mutex> filterLk(impl->filterMutex);
             if (impl->hwNoiseRemoval) {
                 try {
                     auto r = impl->hwNoiseRemoval->process(depthFrame);
@@ -697,7 +720,7 @@ void OrbbecCapture::captureLoop() {
         // the SDK denoising filters so it also affects the point-cloud path
         // (which feeds on `depthFrame`). The SDK frame buffer is read-only,
         // so we wrap a clamped copy in a new OB_FRAME_DEPTH frame.
-        if (depthFrame && impl->params.depthDistFilterEnabled) {
+        if (depthFrame && cfg.depthDistFilterEnabled) {
             auto df = depthFrame->as<ob::DepthFrame>();
             if (df) {
                 uint32_t dw = df->getWidth();
@@ -711,8 +734,8 @@ void OrbbecCapture::captureLoop() {
                     std::memcpy(dbuf->data, dptr, dsz);
                     auto* px = reinterpret_cast<uint16_t*>(dbuf->data);
                     int64_t n = (int64_t)dsz / (int64_t)sizeof(uint16_t);
-                    float minMm = impl->params.depthDistMinMm;
-                    float maxMm = impl->params.depthDistMaxMm;
+                    float minMm = cfg.depthDistMinMm;
+                    float maxMm = cfg.depthDistMaxMm;
                     for (int64_t i = 0; i < n; ++i) {
                         float mm = (float)px[i] * dscale;
                         if (mm < minMm || mm > maxMm) px[i] = 0;
@@ -850,7 +873,7 @@ void OrbbecCapture::captureLoop() {
         // For paths 2 and 3 the alignment direction is chosen by
         // params.pointCloudAlignMode (D2C or C2D).
         std::shared_ptr<RGBDFrame> pcFrame;
-        auto useC2D = static_cast<OBAlignMode>(impl->params.pointCloudAlignMode)
+        auto useC2D = static_cast<OBAlignMode>(cfg.pointCloudAlignMode)
                       == ALIGN_C2D_SW_MODE;
         auto& pcAlign = useC2D ? impl->alignC2D : impl->align;
         if (impl->pointCloudEnabled && pcAlign && impl->pointCloud &&
@@ -858,7 +881,7 @@ void OrbbecCapture::captureLoop() {
             try {
                 std::shared_ptr<ob::FrameSet> pcInput = frameSet;
 
-                if (impl->params.pointCloudUseRawDenoisedDepth && rawDenoisedDepth) {
+                if (cfg.pointCloudUseRawDenoisedDepth && rawDenoisedDepth) {
                     // Build a frameset from the pre-align denoised raw depth
                     // and the color frame, then always use C2D alignment so
                     // the cloud lives at the depth sensor's native resolution.
@@ -884,7 +907,7 @@ void OrbbecCapture::captureLoop() {
                         }
                     }
                 } else {
-                    if (impl->params.pointCloudUseDenoisedDepth) {
+                    if (cfg.pointCloudUseDenoisedDepth) {
                         // Wrap the denoised depth buffer in a new OB_FRAME_DEPTH
                         // video frame and assemble a fresh frameset with it + the
                         // original color frame. The PointCloudFilter / Align then
@@ -1071,7 +1094,10 @@ bool getBoolProp(const std::shared_ptr<ob::Device>& dev, OBPropertyID id) {
 } // namespace
 
 int OrbbecCapture::applyCameraParams(const CameraParams& p) {
-    impl->params = p;
+    {
+        std::lock_guard<std::mutex> lk(impl->paramsMutex);
+        impl->params = p;
+    }
     if (!impl->device) return 0;
     int written = 0;
     auto& d = impl->device;
@@ -1129,9 +1155,9 @@ CameraParams OrbbecCapture::getCameraParams() const {
     p.irGain                = getIntProp (d, OB_PROP_IR_GAIN_INT);
     p.laserOn               = getBoolProp(d, OB_PROP_LASER_BOOL);
     p.ldpOn                 = getBoolProp(d, OB_PROP_LDP_BOOL);
-    p.alignMode             = impl->params.alignMode;
-    p.frameSync             = impl->params.frameSync;
-    p.aggregateAllRequired  = impl->params.aggregateAllRequired;
+    p.alignMode             = [&]{ std::lock_guard<std::mutex> lk(impl->paramsMutex); return impl->params.alignMode; }();
+    p.frameSync             = [&]{ std::lock_guard<std::mutex> lk(impl->paramsMutex); return impl->params.frameSync; }();
+    p.aggregateAllRequired  = [&]{ std::lock_guard<std::mutex> lk(impl->paramsMutex); return impl->params.aggregateAllRequired; }();
     return p;
 }
 
@@ -1179,7 +1205,14 @@ std::shared_ptr<RGBDFrame> OrbbecCapture::getLatestRawFrame() {
 }
 
 void OrbbecCapture::applyDepthFilterParams(const CameraParams& p) {
-    impl->params = p;
+    {
+        std::lock_guard<std::mutex> lk(impl->paramsMutex);
+        impl->params = p;
+    }
+    // The capture thread may be running process() on these exact filter
+    // objects right now; serialize reconfiguration against it.
+    std::lock_guard<std::mutex> filterLk(impl->filterMutex);
+
     // Toggle enable/disable on existing filters (no recreation needed).
     if (impl->hwNoiseRemoval) impl->hwNoiseRemoval->enable(p.hwNoiseRemovalEnabled);
     if (impl->noiseRemoval)   impl->noiseRemoval->enable(p.denoiseFilterEnabled);

@@ -14,6 +14,9 @@ struct VR_BrushPaintUndoAction : public Action{
 	};
 
 	unordered_map<SNSplats*, UndoData> undodatas;
+	// Keep nodes alive so the raw-pointer keys above stay valid while this
+	// undo entry exists (nodes may be erased by merge/conversion/remote delete).
+	vector<shared_ptr<SNSplats>> keepAlive;
 
 	~VR_BrushPaintUndoAction(){
 		for(auto [node, undodata] : undodatas){
@@ -124,11 +127,18 @@ struct VR_BrushPaintAction : public InputAction{
 		auto editor = SplatEditor::instance;
 		auto& settings = editor->settings;
 
+		// beginUndoable() is edge-triggered; if the action was cancelled while the
+		// trigger stayed pressed and is re-activated while still pressed, no undo
+		// action exists. Guard instead of dereferencing null.
+		if(!currentUndoAction) return;
+
 		int numTicks = 1;
 
 		editor->scene.process<SNSplats>([&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->locked) return;
+			// Node may have become visible after beginUndoable() ran.
+			if(!currentUndoAction->undodatas.contains(node)) return;
 
 			auto data = node->dmng.data;
 			data.transform = node->transform_global;
@@ -152,12 +162,6 @@ struct VR_BrushPaintAction : public InputAction{
 		if(!ovr->isActive()) return;
 
 		Controller right = ovr->getRightController();
-
-		if(right.triggered()){
-			beginUndoable();
-		}else if(right.untriggered()){
-			endUndoable();
-		}
 
 		const float MIN_STEPDISTANCE = 3.0f;
 		// do a brush step every <stepdistance> meters
@@ -280,7 +284,7 @@ struct VR_BrushPaintAction : public InputAction{
 		currentUndoAction = make_shared<VR_BrushPaintUndoAction>();
 		
 		// create undo/redo buffers
-		editor->scene.process<SNSplats>([&](SNSplats* node) {
+		editor->scene.process<SNSplats>([&](shared_ptr<SNSplats> node) {
 
 			if(!node->visible) return;
 			if(node->locked) return;
@@ -299,7 +303,8 @@ struct VR_BrushPaintAction : public InputAction{
 			VR_BrushPaintUndoAction::UndoData undodata;
 			undodata.splatcount = data.count;
 			undodata.cptr_stashedColors = cptr_stashedColors;
-			currentUndoAction->undodatas[node] = undodata;
+			currentUndoAction->undodatas[node.get()] = undodata;
+			currentUndoAction->keepAlive.push_back(node);
 		});
 	}
 

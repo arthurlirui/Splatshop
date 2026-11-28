@@ -5,6 +5,9 @@
 
 struct VR_BrushSelectUndoAction : public Action{
 	unordered_map<SNSplats*, CUdeviceptr> splatmasks;
+	// Keep nodes alive so the raw-pointer keys above stay valid while this
+	// undo entry exists (nodes may be erased by merge/conversion/remote delete).
+	vector<shared_ptr<SNSplats>> keepAlive;
 	BRUSHMODE brushmode;
 
 	~VR_BrushSelectUndoAction(){
@@ -146,7 +149,7 @@ struct VR_BrushSelectAction : public InputAction{
 		currentUndoAction->brushmode = settings.brush.mode;
 
 		// Create splatmasks
-		editor->scene.process<SNSplats>([&](SNSplats* node) {
+		editor->scene.process<SNSplats>([&](shared_ptr<SNSplats> node) {
 			if(!node->visible) return;
 			if(node->locked) return;
 
@@ -157,8 +160,9 @@ struct VR_BrushSelectAction : public InputAction{
 			uint32_t requiredBytes = (requiredBits / 8) + 4;
 			CUdeviceptr cptr_splatmask = CURuntime::alloc("SphereSelectUndoAction splatmask", requiredBytes);
 			cuMemsetD8(cptr_splatmask, 0, requiredBytes);
-			
-			currentUndoAction->splatmasks[node] = cptr_splatmask;
+
+			currentUndoAction->splatmasks[node.get()] = cptr_splatmask;
+			currentUndoAction->keepAlive.push_back(node);
 		});
 	}
 

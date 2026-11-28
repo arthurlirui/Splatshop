@@ -44,21 +44,23 @@ struct ProxyControls{
 		this->action = this->action | action;
 		this->mods   = this->mods | mods;
 
+		// Only the release of the SAME button may clear its state; otherwise
+		// releasing e.g. the middle button would clear isLeftDown.
 		if(button == 0 && action == 1){
 			isLeftDown = true;
-		}else if(action == 0){
+		}else if(button == 0 && action == 0){
 			isLeftDown = false;
 		}
 
 		if(button == 2 && action == 1){
 			isMiddleDown = true;
-		}else if(action == 0){
+		}else if(button == 2 && action == 0){
 			isMiddleDown = false;
 		}
 
 		if(button == 1 && action == 1){
 			isRightDown = true;
-		}else if(action == 0){
+		}else if(button == 1 && action == 0){
 			isRightDown = false;
 		}
 

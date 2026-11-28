@@ -59,6 +59,11 @@ struct SNSplatsSequence : public SNSplats {
     // 最近一次 loadFrame 的错误信息（空表示成功）。供 UI 显示。
     std::string lastError;
 
+    // 最近一次加载失败的 targetFrame。-1 表示无失败记录。
+    // updateFrame() 对同一失败帧不逐渲染帧重试（全量 PLY 解析会卡死主线程），
+    // 仅当 targetFrame 变化（播放推进 / 用户再次 seek）时重试。
+    int lastFailedFrame = -1;
+
     // —— 构造 ——
     // 构造一个空序列节点；调用方随后调用 setFrames() 装入帧路径，
     // 或直接用 discoverFrames() 的结果。

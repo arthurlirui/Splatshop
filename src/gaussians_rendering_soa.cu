@@ -385,8 +385,10 @@ void kernel_stageSplats(
 		((ndc.y) * 0.5f + 0.5f) * target.height
 	};
 
-	glm::i16vec2 pixelCoord_encoded = _pixelCoord * 10.0f;
-	vec2 pixelCoord = vec2(pixelCoord_encoded) / 10.0f;
+	// int16 quantization: factor 4 => 0.25px precision, up to 8191px (8K).
+	// A factor of 10 would wrap to negative beyond 3276px (see gaussians_rendering.cu).
+	glm::i16vec2 pixelCoord_encoded = _pixelCoord * 4.0f;
+	vec2 pixelCoord = vec2(pixelCoord_encoded) / 4.0f;
 
 	float quadHalfWidth  = sqrt(basisVector1.x * basisVector1.x + basisVector2.x * basisVector2.x);
 	float quadHalfHeight = sqrt(basisVector1.y * basisVector1.y + basisVector2.y * basisVector2.y);
@@ -539,7 +541,7 @@ void kernel_createTilefragmentArray(
 	float depth = sd_depth[order];
 	// decode_stagedata(stageData, basisVector1, basisVector2, depth);
 
-	vec2 pixelCoord = vec2(imgPos_encoded) / 10.0f;
+	vec2 pixelCoord = vec2(imgPos_encoded) / 4.0f;
 
 	float quadHalfWidth  = sqrt(basisVector1.x * basisVector1.x + basisVector2.x * basisVector2.x);
 	float quadHalfHeight = sqrt(basisVector1.y * basisVector1.y + basisVector2.y * basisVector2.y);
@@ -788,7 +790,7 @@ void kernel_render_gaussians(
 			RasterizationData data;
 			data.dir1 = basisvector1 / dot(basisvector1, basisvector1);
 			data.dir2 = basisvector2 / dot(basisvector2, basisvector2);
-			data.imgpos = vec2(stageData.imgPos_encoded) / 10.0f;
+			data.imgpos = vec2(stageData.imgPos_encoded) / 4.0f;
 			data.depth = depth;
 			data.flags = stageData.flags;
 			data.colors = vec4{

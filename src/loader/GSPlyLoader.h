@@ -24,6 +24,10 @@ namespace fs = std::filesystem;
 
 
 struct GSPlyHeader{
+	// false if the file is not a gaussian-splatting PLY (e.g. a plain
+	// point-cloud PLY) or the header is malformed. Callers should then fall
+	// back to PointCloudPlyLoader instead of using the header.
+	bool valid = true;
 	int numSplats;
 	int bytesPerSplat;
 	int headerSize;
@@ -67,6 +71,7 @@ struct GSPlyLoader{
 		if(!potentialHeaderData){
 			println("ERROR: failed to read PLY header from '{}'", path);
 			GSPlyHeader header;
+			header.valid = false;
 			header.numSplats = 0;
 			header.bytesPerSplat = 0;
 			header.headerSize = 0;
@@ -80,6 +85,7 @@ struct GSPlyLoader{
 		if(posStartEndHeader == string::npos){
 			println("ERROR: 'end_header' not found in PLY file '{}'", path);
 			GSPlyHeader header;
+			header.valid = false;
 			header.numSplats = 0;
 			header.bytesPerSplat = 0;
 			header.headerSize = 0;
@@ -109,14 +115,20 @@ struct GSPlyLoader{
 
 		for(string line : lines){
 
-			// remove potentially present carriage-return characters
-			// line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+			// Remove carriage-return characters: without this, CRLF files make
+			// every last header token end in '\r' ("x\r"), so the attribute
+			// name matching below silently fails and the data is parsed with
+			// all offsets at 0 (corrupted scale/rotation/color, no error).
+			line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
 
 			vector<string> tokens = split(line, ' ');
 
-			if(tokens[0] == "element" && tokens[1] == "vertex"){
+			// Skip empty lines / malformed short lines (e.g. in corrupt files).
+			if(tokens.size() < 2) continue;
+
+			if(tokens[0] == "element" && tokens.size() >= 3 && tokens[1] == "vertex"){
 				numSplats = std::stoi(tokens[2]);
-			}else if(tokens[0] == "property"){
+			}else if(tokens[0] == "property" && tokens.size() >= 3){
 				string type = tokens[1];
 				string name = tokens[2];
 
@@ -146,8 +158,18 @@ struct GSPlyLoader{
 				if(tokens[1] == "float"){
 					byteOffset += 4;
 				}else{
-					cout << format("type not implemented: {} \n", type);
-					exit(123);
+					// Not a gaussian-splatting PLY (e.g. uchar color properties).
+					// Report and bail out with an invalid header instead of
+					// killing the whole editor.
+					cout << format("GSPlyLoader: unsupported property type '{}' for '{}'\n", type, name);
+					GSPlyHeader header;
+					header.valid = false;
+					header.numSplats = 0;
+					header.bytesPerSplat = 0;
+					header.headerSize = 0;
+					header.numSHCoefficients = 0;
+					header.shDegree = 0;
+					return header;
 				}
 
 
@@ -168,8 +190,15 @@ struct GSPlyLoader{
 		}else if(SHs == 16){
 			shDegree = 3;
 		}else{
-			cout << format("unkown amount of SH components: {} \n", SHs);
-			exit(123);
+			cout << format("GSPlyLoader: unkown amount of SH components: {} \n", SHs);
+			GSPlyHeader header;
+			header.valid = false;
+			header.numSplats = 0;
+			header.bytesPerSplat = 0;
+			header.headerSize = 0;
+			header.numSHCoefficients = 0;
+			header.shDegree = 0;
+			return header;
 		}
 
 		GSPlyHeader header;
@@ -192,6 +221,13 @@ struct GSPlyLoader{
 	static shared_ptr<Splats> load(string path){
 
 		auto header = readHeader(path);
+
+		if(!header.valid){
+			// Not a gaussian-splatting PLY or malformed header.
+			// Let the caller decide how to handle it (e.g. fall back to
+			// PointCloudPlyLoader) instead of exiting the editor.
+			return nullptr;
+		}
 
 		// header.numSplats = min(header.numSplats, 40'000'000);
 

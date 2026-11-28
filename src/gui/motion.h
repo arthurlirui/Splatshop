@@ -420,10 +420,21 @@ void SplatEditor::makeMotionGUI(){
 			if(!rigNode){
 				ImGui::TextDisabled("Select a rigged splat node, or create one below.");
 				if(sel && dynamic_cast<SNSplats*>(sel.get())){
-					if(ImGui::Button("Attach procedural test rig")){
+					// uploadSplats() clears node->splats once loading finishes, so the
+					// common case (model fully loaded) has no host splat data left.
+					// Converting then would silently swap the model out of the scene
+					// for an empty rigged node — require a fully loaded host buffer.
+					auto snSplats = dynamic_pointer_cast<SNSplats>(sel);
+					bool canAttachRig = snSplats->splats
+						&& snSplats->splats->numSplats > 0
+						&& snSplats->splats->numSplatsLoaded == snSplats->splats->numSplats;
+
+					if(!canAttachRig){
+						ImGui::TextDisabled(
+							"Host splat data not available (model already uploaded or still loading).");
+					}else if(ImGui::Button("Attach procedural test rig")){
 						// Replace the selected SNSplats with a SNRiggedSplats wrapping
 						// the same splat data, then build the procedural skeleton.
-						auto snSplats = dynamic_pointer_cast<SNSplats>(sel);
 						auto rigged = make_shared<SNRiggedSplats>(snSplats->name + "_rigged", snSplats->splats);
 						rigged->dmng.data.numSHCoefficients = snSplats->dmng.data.numSHCoefficients;
 						rigged->dmng.data.shDegree = snSplats->dmng.data.shDegree;

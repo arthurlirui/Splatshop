@@ -1299,6 +1299,7 @@ void SplatEditor::loadTempSplats(string path){
 	}
 
 	auto splats = GSPlyLoader::load(path);
+	if(!splats) return;
 
 	shared_ptr<SNSplats> node = make_shared<SNSplats>(splats->name, splats);
 	node->dmng.data.writeDepth = false;
@@ -1637,7 +1638,12 @@ CommonLaunchArgs SplatEditor::getCommonLaunchArgs(){
 
 	KeyEvents keyEvents;
 	keyEvents.numEvents = 0;
-	for(int64_t i = 0; i < Runtime::frame_keys.size(); i++){
+	// KeyEvents::events has a fixed capacity. A frame with more events (low
+	// framerate + key repeat, or remote-injected keys) would otherwise write
+	// past the end of CommonLaunchArgs and make device kernels read out of
+	// bounds via numEvents.
+	const int64_t MAX_KEY_EVENTS = (int64_t)std::size(keyEvents.events);
+	for(int64_t i = 0; i < (int64_t)Runtime::frame_keys.size() && i < MAX_KEY_EVENTS; i++){
 		KeyEvents::KeyEvent event;
 		event.key = Runtime::frame_keys[i];
 		event.action = Runtime::frame_actions[i];

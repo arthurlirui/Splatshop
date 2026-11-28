@@ -13,6 +13,9 @@ struct PaintUndoAction : public Action{
 	};
 
 	unordered_map<SNSplats*, UndoData> undodatas;
+	// Keep nodes alive so the raw-pointer keys above stay valid while this
+	// undo entry exists (nodes may be erased by merge/conversion/remote delete).
+	vector<shared_ptr<SNSplats>> keepAlive;
 
 	~PaintUndoAction(){
 		for(auto [node, undodata] : undodatas){
@@ -181,7 +184,7 @@ struct SpherePaintAction : public InputAction{
 		currentUndoAction = make_shared<PaintUndoAction>();
 		
 		// create undo/redo buffers
-		editor->scene.process<SNSplats>([&](SNSplats* node) {
+		editor->scene.process<SNSplats>([&](shared_ptr<SNSplats> node) {
 
 			if(!node->visible) return;
 			if(node->locked) return;
@@ -200,7 +203,8 @@ struct SpherePaintAction : public InputAction{
 			PaintUndoAction::UndoData undodata;
 			undodata.splatcount = data.count;
 			undodata.cptr_stashedColors = cptr_stashedColors;
-			currentUndoAction->undodatas[node] = undodata;
+			currentUndoAction->undodatas[node.get()] = undodata;
+			currentUndoAction->keepAlive.push_back(node);
 		});
 	}
 
@@ -226,9 +230,14 @@ struct SpherePaintAction : public InputAction{
 		auto editor = SplatEditor::instance;
 		auto& settings = editor->settings;
 
+		// beginUndoable() is edge-triggered; if the action was cancelled while the
+		// button stayed pressed (e.g. right-click cancel) and is re-activated while
+		// still pressed, no undo action exists. Guard instead of dereferencing null.
+		if(!currentUndoAction) return;
+
 		if(editor->deviceState.hovered_depth < Infinity){
 			vec3 spherePos = editor->deviceState.hovered_pos;
-			
+
 			int numTicks = 1;
 
 			editor->scene.process<SNSplats>([&](SNSplats* node) {
@@ -236,6 +245,8 @@ struct SpherePaintAction : public InputAction{
 				if(!node->visible) return;
 				if(node->locked) return;
 				if(!editor->launchArgs.mouseEvents.isLeftDown) return;
+				// Node may have become visible after beginUndoable() ran.
+				if(!currentUndoAction->undodatas.contains(node)) return;
 
 				GaussianData& data = node->dmng.data;
 				data.transform = node->transform_global;

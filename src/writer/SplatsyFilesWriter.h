@@ -167,7 +167,11 @@ namespace SplatsyFilesWriter{
 		for(int batchIndex = 0; batchIndex < numBatches; batchIndex++){
 
 			// wait until current batch is downloaded
-			cuStreamWaitEvent(0, event_memcopied, CU_EVENT_WAIT_DEFAULT);
+				// cuStreamWaitEvent(0, ...) is a GPU-side wait and does NOT block
+				// the CPU: the swaps below would read buffers whose DtoH copy may
+				// still be in flight (pageable-memory transfers only happen to
+				// look synchronous). Synchronize the host on the event instead.
+				cuEventSynchronize(event_memcopied);
 			
 			std::swap(position_loading , position_processing);
 			std::swap(scale_loading    , scale_processing);

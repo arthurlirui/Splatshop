@@ -128,7 +128,7 @@ void kernel_render_gaussians_subsets(
 			RasterizationData data;
 			data.dir1 = normalize(basisvector1) / length(basisvector1);
 			data.dir2 = normalize(basisvector2) / length(basisvector2);
-			data.imgpos = vec2(stageData.imgPos_encoded) / 10.0f;
+			data.imgpos = vec2(stageData.imgPos_encoded) / 4.0f; // see imgpos quantization note in gaussians_rendering.cu
 			data.depth = depth;
 			// data.flags = stageData.flags;
 			data.colors = vec4{

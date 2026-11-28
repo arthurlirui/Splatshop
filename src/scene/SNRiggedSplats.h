@@ -53,6 +53,12 @@ struct RigAsset {
 	shared_ptr<CudaVirtualMemory> vm_blendshapeDeltas = nullptr;
 	CUdeviceptr cptr_blendshapeDeltas = 0;
 
+	// Device copy of the per-frame blendshape weights (currentFace.weights).
+	// The skinning kernel dereferences these on the device, so the host array
+	// must be uploaded here before each dispatch.
+	shared_ptr<CudaVirtualMemory> vm_faceWeights = nullptr;
+	CUdeviceptr cptr_faceWeights = 0;
+
 	void allocDevice(int64_t numSplats);
 	void freeDevice();
 };

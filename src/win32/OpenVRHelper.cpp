@@ -195,7 +195,11 @@ void OpenVRHelper::processEvents() {
 
 		double ellapsedSinceStart = now() - t_start_playing;
 
-		while(currentPlayback->getCurrentFrame().timestamp < ellapsedSinceStart){
+		// Guard both against the playback being stopped inside the loop
+		// (stopPlaying() nulls currentPlayback — the loop condition would
+		// dereference it) and against an empty recording (infinite loop).
+		while(currentPlayback && !currentPlayback->frames.empty()
+			  && currentPlayback->getCurrentFrame().timestamp < ellapsedSinceStart){
 			currentPlayback->currentFrameIndex++;
 
 			if(currentPlayback->currentFrameIndex >= currentPlayback->frames.size()){
@@ -210,7 +214,7 @@ void OpenVRHelper::processEvents() {
 		}
 
 
-		return; 
+		return;
 	}
 
 	VREvent_t event;

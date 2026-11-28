@@ -50,17 +50,36 @@ void SplatEditor::update(){
 	// 高斯泼溅序列回放：按用户输入的目标 FPS 推进 SNSplatsSequence 节点的
 	// 帧索引，并触发整帧替换（主线程同步加载 + 一次性 HtoD 上传）。
 	// 节点的 transform 不变，满足「每帧保持和上一帧相同的位姿」。
+	//
+	// seqPlayer 是编辑器级单实例：每渲染帧只对「主序列节点」（第一个可见
+	// 序列节点）调用一次 update() 推进时间，然后把帧号广播给所有可见序列
+	// 节点（各自按自身帧数 clamp）。不能在 forEach 里对每个节点都调
+	// update()——N 个节点会把 accumulator 加 N 倍 dt，currentFrame 也会被
+	// 各节点互相回拉。
 	{
 		static double lastSeqTime = now();
 		double curSeqTime = now();
 		double seqDt = curSeqTime - lastSeqTime;
 		lastSeqTime = curSeqTime;
 
+		SNSplatsSequence* primarySeq = nullptr;
 		scene.forEach<SNSplatsSequence>([&](SNSplatsSequence* node) {
 			if (!node->visible) return;
-			seqPlayer.update(node, seqDt);
-			node->updateFrame();
+			if (!primarySeq) primarySeq = node;
 		});
+
+		if (primarySeq) {
+			seqPlayer.update(primarySeq, seqDt);
+
+			scene.forEach<SNSplatsSequence>([&](SNSplatsSequence* node) {
+				if (!node->visible) return;
+				int last = (int)node->framePaths.size() - 1;
+				if (last >= 0) {
+					node->targetFrame = std::clamp(seqPlayer.currentFrame, 0, last);
+				}
+				node->updateFrame();
+			});
+		}
 	}
 
 	// Motion control: accumulate rigged-splat joint poses into skinning matrices

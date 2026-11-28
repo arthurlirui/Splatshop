@@ -71,8 +71,12 @@ void initScene() {
 			SplatsyFilesLoader::load(path, editor->scene, *Runtime::controls);
 		}else if(iEndsWith(path, ".ply")){
 			auto splats = GSPlyLoader::load(path);
-			shared_ptr<SNSplats> node = make_shared<SNSplats>(splats->name, splats);
-			editor->scene.world->children.push_back(node);
+			if(splats){
+				shared_ptr<SNSplats> node = make_shared<SNSplats>(splats->name, splats);
+				editor->scene.world->children.push_back(node);
+			}else{
+				println("Could not load '{}' as a gaussian splatting PLY.", path);
+			}
 		}
 
 		// Runtime::controls->yaw    = 3.155;
@@ -358,9 +362,13 @@ int main(){
 						Runtime::controls->focus(points->min, points->max, 1.0f);
 					}else{
 						auto splats = GSPlyLoader::load(path);
-						shared_ptr<SNSplats> node = make_shared<SNSplats>(splats->name, splats);
-						editor->scene.world->children.push_back(node);
-						editor->setSelectedNode(node.get());
+						if(splats){
+							shared_ptr<SNSplats> node = make_shared<SNSplats>(splats->name, splats);
+							editor->scene.world->children.push_back(node);
+							editor->setSelectedNode(node.get());
+						}else{
+							println("Could not load '{}' as a gaussian splatting PLY.", path);
+						}
 					}
 				}else if(iEndsWith(path, ".las")){
 					// Point cloud: LAS → SNPoints. Loads incrementally on a background

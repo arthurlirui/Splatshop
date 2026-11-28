@@ -122,8 +122,17 @@ void RiggedHumanController::dispatchSkinning(Scene& scene) {
 		CUdeviceptr boneWeights  = node->rig.cptr_boneWeights;
 		CUdeviceptr skinMats     = node->cptr_skinningMatrices;
 		CUdeviceptr bsDeltas     = node->rig.cptr_blendshapeDeltas;
-		float* faceWeights       = const_cast<float*>(node->currentFace.weights);
+		CUdeviceptr faceWeights  = node->rig.cptr_faceWeights;
 
+		// The kernel dereferences the face weights on the device: upload the
+		// host-side weights before each dispatch (blendshape path only).
+		if(blendshapeCount > 0 && faceWeights != 0){
+			CURuntime::check(cuMemcpyHtoD(faceWeights,
+				node->currentFace.weights, sizeof(float) * blendshapeCount));
+		}
+
+		// cuLaunchKernel's kernelParams must contain ADDRESSES of the argument
+		// values, not the values themselves.
 		void* args[] = {
 			&splatCount,
 			&numJoints,
@@ -132,7 +141,7 @@ void RiggedHumanController::dispatchSkinning(Scene& scene) {
 			&restPosition, &restScale, &restQuat,
 			&boneIndices, &boneWeights,
 			&skinMats,
-			&bsDeltas, faceWeights,
+			&bsDeltas, &faceWeights,
 		};
 
 		editor->prog_skinning->launch("kernel_skin_splats", args, splatCount, editor->mainstream);

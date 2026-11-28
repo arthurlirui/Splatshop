@@ -253,6 +253,11 @@ void SNSplatsSequence::replaceDeviceData(const shared_ptr<Splats>& splats) {
     gd.count = N;
     gd.numUploaded = N;
 
+    // 整帧替换后必须清零 flags：上一帧的选择/删除标志不能带到下一帧，且
+    // commit() 新映射的物理页内容不保证清零，垃圾 FLAGS_DELETED 位会让
+    // 随机 splat 被渲染剔除。
+    CURuntime::check(cuMemsetD32((CUdeviceptr)gd.flags, 0, N));
+
     // 序列节点的 AABB 取当前帧；transform 不变，所以渲染时世界 AABB
     // 由 Scene::updateTransformations() 自然计算。
     aabb.min = splats->min;
@@ -262,8 +267,15 @@ void SNSplatsSequence::replaceDeviceData(const shared_ptr<Splats>& splats) {
 void SNSplatsSequence::updateFrame() {
     if (framePaths.empty()) return;
     if (targetFrame == currentFrame) return;
+    // 同一帧加载失败后不要在每个渲染帧上重试（损坏帧的全量解析会卡死主线程，
+    // 播放也会停摆）。只在 targetFrame 变化（播放推进或用户再次 seek）时重试。
+    if (targetFrame == lastFailedFrame) return;
     // 静默加载新帧。失败时 lastError 已被 loadFrame 设置，UI 会显示。
-    loadFrame(targetFrame);
+    if(loadFrame(targetFrame)){
+        lastFailedFrame = -1;
+    }else{
+        lastFailedFrame = targetFrame;
+    }
 }
 
 // ---------------------------------------------------------------------------

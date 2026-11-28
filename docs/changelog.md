@@ -1,18 +1,18 @@
 # 变更日志 (Changelog)
 
 > 本项目采用 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
-> 版本号定义在仓库根目录的 `VERSION` 文件中，由 CMake 读取并注入为编译定义 `SPLATSHOP_VERSION`。
+> 版本号定义在仓库根目录的 `VERSION.txt` 文件中，由 CMake 读取并注入为编译定义 `SPLATSHOP_VERSION`。
 
 ---
 
 ## [0.3.0] — 2026-10-14
 
 ### 新增
-- 版本管理系统：根目录 `VERSION` 文件作为版本号单一来源，CMake 读取并暴露 `PROJECT_VERSION` 和 `SPLATSHOP_VERSION` 编译定义
+- 版本管理系统：根目录 `VERSION.txt` 文件作为版本号单一来源，CMake 读取并暴露 `PROJECT_VERSION` 和 `SPLATSHOP_VERSION` 编译定义
 - 项目文档体系：`docs/architecture.md`、`docs/build_guide.md`、`docs/source_structure.md`、`docs/changelog.md`、`docs/index.md`
 
 ### 变更
-- `CMakeLists.txt` `project()` 调用增加 `VERSION` 和 `DESCRIPTION` 字段，从 `VERSION` 文件读取
+- `CMakeLists.txt` `project()` 调用增加 `VERSION` 和 `DESCRIPTION` 字段，从 `VERSION.txt` 文件读取
 
 ---
 

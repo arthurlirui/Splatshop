@@ -34,6 +34,7 @@ struct SplatsyFilesLoader{
 	static shared_ptr<SNSplats> loadSNSplats(string nodePath, Scene& scene){
 		
 		shared_ptr<Splats> splats = GSPlyLoader::load(nodePath);
+		if(!splats) return nullptr;
 
 		mat4 transform = mat4(1.0f);
 		// if(j_node.contains("transform")){
@@ -98,13 +99,18 @@ struct SplatsyFilesLoader{
 		for(string path : splatsfiles){
 			if(iEndsWith(path, ".ply")){
 				auto node = loadSNSplats(path, scene);
-				scene.world->children.push_back(node);
+				if(node){
+					scene.world->children.push_back(node);
+				}else{
+					println("SplatsyFilesLoader: skipping unloadable PLY '{}'", path);
+				}
 			}
 		}
 
 		for(string path : assetsfiles){
 			if(iEndsWith(path, ".ply")){
 				auto node = loadSNSplats(path, scene);
+				if(!node) continue;
 				node->dmng.data.writeDepth = false;
 				node->hidden = true;
 				AssetLibrary::assets.push_back(node);

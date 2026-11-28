@@ -1,9 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
 
-# Read the canonical version from VERSION (single source of truth).
+# Read the canonical version from VERSION.txt (single source of truth).
 # Keeping the version in a standalone file lets scripts, CI, and packaging
 # tools consume it without parsing CMake.
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _splatshop_version_raw
+# NOTE: the file MUST NOT be named plain "VERSION": the NVRTC JIT compile at
+# runtime passes "-I ./" and CCCL probes __has_include(<version>); on the
+# case-insensitive Windows filesystem a root-level "VERSION" file is picked
+# up as the C++ <version> header and breaks compilation of every .cu file.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION.txt" _splatshop_version_raw
      LIMIT_COUNT 1)
 string(STRIP "${_splatshop_version_raw}" _splatshop_version)
 

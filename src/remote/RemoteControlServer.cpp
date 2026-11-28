@@ -29,7 +29,15 @@
 #include "../motion/MotionTypes.h"
 #include "Splats.h"              // Splats struct + createSphere
 #include "../loader/GSPlyLoader.h"
+#include "../loader/PointCloudPlyLoader.h"
 #include "../loader/SplatsyFilesLoader.h"
+#include "../scene/SNPoints.h"
+#include "../scene/SNSplatsSequence.h"
+
+// stb_image_write: declarations only. The implementation lives in
+// ImageLoader.cpp (STB_IMAGE_WRITE_IMPLEMENTATION without STATIC), so we link
+// against that; do NOT define another implementation here.
+#include "stb/stb_image_write.h"
 
 // Sockets
 #ifdef _WIN32
@@ -594,6 +602,11 @@ static json cmd_scene_splats_create_sphere(const json& a) {
 	// Required: radius. Optional: center (default origin), count (default 576), color.
 	float radius  = a.value("radius", 1.0f);
 	int   count   = a.value("count", 576);
+	// Guard against negative/huge counts: a bad value would otherwise turn
+	// into a huge Buffer allocation and terminate the whole editor.
+	if(count < 0 || count > 10'000'000) {
+		throw runtime_error("count must be in [0, 10000000]");
+	}
 	float cx = 0, cy = 0, cz = 0;
 	if(a.contains("center")) {
 		const json& c = a["center"];
@@ -693,6 +706,9 @@ static json cmd_scene_splats_create_box(const json& a) {
 	if(!getVec3f(a, "min", mn, true) || !getVec3f(a, "max", mx, true))
 		throw runtime_error("invalid min/max");
 	int count = a.value("count", 1000);
+	if(count < 0 || count > 10'000'000) {
+		throw runtime_error("count must be in [0, 10000000]");
+	}
 	uint16_t cr,cg,cb,ca;
 	parseColor(a, "color", cr,cg,cb,ca, true);
 
@@ -742,13 +758,157 @@ static json cmd_scene_splats_load_file(const json& a) {
 	if(!fs::exists(path)) throw runtime_error("file not found: " + path);
 
 	if(iEndsWith(path, ".ply")){
+		// A plain point-cloud PLY (uchar color properties etc.) would make
+		// GSPlyLoader exit() the whole editor. Try the GS loader first, and
+		// fall back to the point-cloud loader exactly like the drag&drop path
+		// in main.cpp does.
 		auto splats = GSPlyLoader::load(path);
+		if(splats == nullptr){
+			auto points = PointCloudPlyLoader::load(path);
+			if(points == nullptr) throw runtime_error("failed to load PLY: " + path);
+			// Same node construction as the drag&drop path in main.cpp.
+			auto node = make_shared<SNPoints>(points->name, points);
+			SplatEditor::instance->scene.world->children.push_back(node);
+			return json{{"msg", "point cloud loaded from " + path}};
+		}
 		return attachSplatsNode(splats, glm::vec3(1,0,0));
 	} else if(iEndsWith(path, ".json")){
 		SplatsyFilesLoader::load(path, SplatEditor::instance->scene, *Runtime::controls);
 		return json{{"msg", "scene loaded from " + path}};
 	}
 	throw runtime_error("unsupported file format (use .ply or .json): " + path);
+}
+
+// ---------------------------------------------------------------------------
+// Splats sequence playback (SNSplatsSequence + editor->seqPlayer).
+// Mirrors the GUI import dialog: discover frames, load the first one
+// synchronously, then drive the shared editor-level SequencePlayer.
+// ---------------------------------------------------------------------------
+static SNSplatsSequence* firstSequenceNode() {
+	SNSplatsSequence* seq = nullptr;
+	if(SplatEditor::instance) {
+		SplatEditor::instance->scene.forEach<SNSplatsSequence>([&](SNSplatsSequence* n){
+			if(!seq) seq = n;
+		});
+	}
+	return seq;
+}
+
+static json cmd_scene_splats_sequence_load(const json& a) {
+	if(!a.contains("path") || !a["path"].is_string())
+		throw runtime_error("path required (directory or glob, e.g. 'frame_*.ply')");
+	string path = a["path"].get<string>();
+	if(!SplatEditor::instance) throw runtime_error("editor not ready");
+	if(!fs::exists(path)) throw runtime_error("path not found: " + path);
+
+	auto frames = SNSplatsSequence::discoverFrames(path, true);
+	if(frames.empty()) throw runtime_error("no .ply frames found under: " + path);
+
+	string name = a.value("name", fs::path(path).filename().string());
+	auto node = make_shared<SNSplatsSequence>(name);
+	if(!node->setFrames(frames)){
+		throw runtime_error("failed to load the first frame of: " + path);
+	}
+	SplatEditor::instance->scene.world->children.push_back(node);
+	SplatEditor::instance->setSelectedNode(node.get());
+	println("RemoteControl: loaded splats sequence '{}' with {} frames", name, frames.size());
+	return json{
+		{"id", node->ID},
+		{"name", node->name},
+		{"frames", frames.size()},
+		{"currentFrame", node->currentFrame},
+	};
+}
+
+static json cmd_scene_splats_sequence_play(const json& a) {
+	if(!SplatEditor::instance) throw runtime_error("editor not ready");
+	auto& sp = SplatEditor::instance->seqPlayer;
+	if(a.contains("loop")) sp.loop = a["loop"].get<bool>();
+	if(a.contains("fps")) sp.targetFps = a["fps"].get<double>();
+	if(sp.targetFps < 0.0) sp.targetFps = 0.0;
+	// Align the player to whatever frame the sequence currently shows.
+	if(auto* seq = firstSequenceNode()){
+		if(seq->currentFrame >= 0) sp.currentFrame = seq->currentFrame;
+	}
+	sp.play();
+	return json{{"playing", sp.playing}, {"loop", sp.loop}, {"fps", sp.targetFps}};
+}
+
+static json cmd_scene_splats_sequence_pause(const json&) {
+	if(!SplatEditor::instance) throw runtime_error("editor not ready");
+	SplatEditor::instance->seqPlayer.pause();
+	return json{{"playing", false}};
+}
+
+static json cmd_scene_splats_sequence_stop(const json&) {
+	if(!SplatEditor::instance) throw runtime_error("editor not ready");
+	auto& sp = SplatEditor::instance->seqPlayer;
+	sp.stop();
+	if(auto* seq = firstSequenceNode()) sp.seek(seq, 0);
+	return json{{"playing", sp.playing}, {"frame", sp.currentFrame}};
+}
+
+static json cmd_scene_splats_sequence_seek(const json& a) {
+	if(!SplatEditor::instance) throw runtime_error("editor not ready");
+	auto* seq = firstSequenceNode();
+	if(!seq) throw runtime_error("no sequence node in scene");
+	if(!a.contains("frame") || !a["frame"].is_number_integer())
+		throw runtime_error("frame required (integer)");
+	SplatEditor::instance->seqPlayer.seek(seq, a["frame"].get<int>());
+	return json{{"frame", SplatEditor::instance->seqPlayer.currentFrame}};
+}
+
+static json cmd_scene_splats_sequence_status(const json&) {
+	if(!SplatEditor::instance) throw runtime_error("editor not ready");
+	auto& sp = SplatEditor::instance->seqPlayer;
+	auto* seq = firstSequenceNode();
+	return json{
+		{"playing", sp.playing}, {"loop", sp.loop}, {"fps", sp.targetFps},
+		{"playerFrame", sp.currentFrame},
+		{"loadedFrame", seq ? seq->currentFrame : -1},
+		{"frameCount", seq ? (int64_t)seq->framePaths.size() : 0},
+		{"lastError", seq ? seq->lastError : ""},
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Viewport capture: read back the CUDA framebuffer (the pure 3D render,
+// without the ImGui UI) and write it to a PNG/JPG file.
+// The framebuffer is W*H uint64 with the RGBA8 pixel in the low 32 bits.
+// ---------------------------------------------------------------------------
+static json cmd_viewport_capture(const json& a) {
+	if(!a.contains("path") || !a["path"].is_string())
+		throw runtime_error("path required (.png or .jpg output file)");
+	string path = a["path"].get<string>();
+	auto editor = SplatEditor::instance;
+	if(!editor) throw runtime_error("editor not ready");
+	int W = GLRenderer::width;
+	int H = GLRenderer::height;
+	if(W <= 0 || H <= 0) throw runtime_error("viewport has zero size");
+	if(editor->virt_framebuffer->cptr == 0) throw runtime_error("framebuffer not ready");
+
+	std::vector<uint64_t> fb(size_t(W) * H);
+	CURuntime::check(cuStreamSynchronize(editor->mainstream));
+	CURuntime::check(cuMemcpyDtoH(fb.data(), editor->virt_framebuffer->cptr,
+		size_t(W) * H * sizeof(uint64_t)));
+
+	std::vector<uint8_t> rgba(size_t(W) * H * 4);
+	for(size_t i = 0; i < fb.size(); i++){
+		uint32_t c = uint32_t(fb[i] & 0xffffffffu);
+		rgba[i * 4 + 0] = uint8_t((c >>  0) & 0xff);
+		rgba[i * 4 + 1] = uint8_t((c >>  8) & 0xff);
+		rgba[i * 4 + 2] = uint8_t((c >> 16) & 0xff);
+		rgba[i * 4 + 3] = 255;
+	}
+
+	int ok = 0;
+	if(iEndsWith(path, ".jpg") || iEndsWith(path, ".jpeg")){
+		ok = stbi_write_jpg(path.c_str(), W, H, 4, rgba.data(), 90);
+	}else{
+		ok = stbi_write_png(path.c_str(), W, H, 4, rgba.data(), W * 4);
+	}
+	if(!ok) throw runtime_error("failed to write image: " + path);
+	return json{{"width", W}, {"height", H}, {"path", path}};
 }
 
 static json cmd_scene_node_remove(const json& a) {
@@ -981,6 +1141,13 @@ static const unordered_map<string, Handler>& handlers() {
 		{"scene.splats.create_points", cmd_scene_splats_create_points},
 		{"scene.splats.create_box",    cmd_scene_splats_create_box},
 		{"scene.splats.load_file",     cmd_scene_splats_load_file},
+		{"scene.splats_sequence.load",  cmd_scene_splats_sequence_load},
+		{"scene.splats_sequence.play",  cmd_scene_splats_sequence_play},
+		{"scene.splats_sequence.pause", cmd_scene_splats_sequence_pause},
+		{"scene.splats_sequence.stop",  cmd_scene_splats_sequence_stop},
+		{"scene.splats_sequence.seek",  cmd_scene_splats_sequence_seek},
+		{"scene.splats_sequence.status",cmd_scene_splats_sequence_status},
+		{"viewport.capture",         cmd_viewport_capture},
 		{"scene.node.remove",     cmd_scene_node_remove},
 		{"scene.splats.set_color",cmd_scene_splats_set_color},
 		{"scene.points.ba.convert", cmd_scene_points_ba_convert},
@@ -1009,16 +1176,19 @@ static json runOnMainThread(int /*id*/, const string& cmd, const json& args) {
 	}
 	Handler h = it->second;
 
-	promise<json> prom;
-	future<json>  fut = prom.get_future();
-	schedule([&prom, h, args]() {
+	// The promise must be shared_ptr-owned: if we time out below, this stack
+	// frame (and a by-reference captured promise) would be destroyed while the
+	// scheduled lambda may still run later and call set_value() on it.
+	auto prom = make_shared<promise<json>>();
+	future<json>  fut = prom->get_future();
+	schedule([prom, h, args]() {
 		try {
 			json data = h(args);
-			prom.set_value(json{{"ok", true}, {"data", std::move(data)}});
+			prom->set_value(json{{"ok", true}, {"data", std::move(data)}});
 		} catch(const std::exception& e) {
-			prom.set_value(json{{"ok", false}, {"error", e.what()}});
+			prom->set_value(json{{"ok", false}, {"error", e.what()}});
 		} catch(...) {
-			prom.set_value(json{{"ok", false}, {"error", "unknown exception"}});
+			prom->set_value(json{{"ok", false}, {"error", "unknown exception"}});
 		}
 	});
 
@@ -1053,6 +1223,9 @@ static bool sendAll(int sock, const string& buf) {
 
 static bool recvLine(int sock, string& line) {
 	line.clear();
+	// Cap the line length so a misbehaving client that never sends a newline
+	// cannot grow the buffer without bound.
+	constexpr size_t MAX_LINE = 1 * 1024 * 1024; // 1 MB
 	char c;
 	while(true) {
 #ifdef _WIN32
@@ -1062,6 +1235,7 @@ static bool recvLine(int sock, string& line) {
 #endif
 		if(n <= 0) return false;
 		if(c == '\n') return true;
+		if(line.size() >= MAX_LINE) return false;
 		line.push_back(c);
 	}
 }
@@ -1080,9 +1254,41 @@ bool RemoteControlServer::handleConnection(int clientSock) {
 			continue;
 		}
 
-		int id = req.value("id", 0);
-		string cmd = req.value("cmd", "");
-		json args = req.value("args", json::object());
+		// json::value() throws if the root is not an object or a field has the
+		// wrong type; a malformed request must not escape this (detached)
+		// thread and terminate the whole editor.
+		int id = 0;
+		string cmd;
+		json args = json::object();
+		try {
+			if(!req.is_object()) {
+				throw std::runtime_error("request must be a JSON object");
+			}
+			if(req.contains("id")) {
+				const json& idv = req["id"];
+				if(idv.is_number_integer()) {
+					id = idv.get<int>();
+				} else if(!idv.is_null()) {
+					throw std::runtime_error("'id' must be an integer or null");
+				}
+			}
+			if(!req["cmd"].is_string()) {
+				throw std::runtime_error("'cmd' must be a string");
+			}
+			cmd = req.value("cmd", "");
+			if(req.contains("args") && !req["args"].is_object()) {
+				throw std::runtime_error("'args' must be an object");
+			}
+			args = req.value("args", json::object());
+		} catch(const std::exception& e) {
+			json err = {{"id", nullptr}, {"ok", false}, {"error", string("bad request: ") + e.what()}};
+			sendAll(clientSock, err.dump() + "\n");
+			continue;
+		} catch(...) {
+			json err = {{"id", nullptr}, {"ok", false}, {"error", "bad request: unknown error"}};
+			sendAll(clientSock, err.dump() + "\n");
+			continue;
+		}
 
 		json resp = runOnMainThread(id, cmd, args);
 		resp["id"] = id;

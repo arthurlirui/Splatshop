@@ -111,7 +111,12 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
 	// cout << "start button: " << button << ", action: " << action << ", mods: " << mods << endl;
 
 	ImGuiIO& io = ImGui::GetIO();
-	if(io.WantCaptureMouse){
+	// Presses over an ImGui window belong to the UI, but releases must ALWAYS
+	// update the button state: a press on the canvas followed by a release over
+	// a toolbar would otherwise leave isLeftDown stuck at true forever (undo
+	// actions never finalize, and re-activating a paint tool while still
+	// holding the button hits the null-undo crash path).
+	if(io.WantCaptureMouse && action != GLFW_RELEASE){
 		return;
 	}
 

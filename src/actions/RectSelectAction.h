@@ -5,6 +5,9 @@
 struct RectSelectUndoAction : public Action{
 
 	unordered_map<SNSplats*, CUdeviceptr> splatmasks;
+	// Keep nodes alive so the raw-pointer keys above stay valid while this
+	// undo entry exists (nodes may be erased by merge/conversion/remote delete).
+	vector<shared_ptr<SNSplats>> keepAlive;
 
 	~RectSelectUndoAction(){
 		println("Freeing RectSelectUndoAction undodata");
@@ -55,7 +58,7 @@ struct RectSelectAction : public InputAction{
 		currentUndoAction = make_shared<RectSelectUndoAction>();
 
 		// Create splatmasks
-		editor->scene.process<SNSplats>([&](SNSplats* node) {
+		editor->scene.process<SNSplats>([&](shared_ptr<SNSplats> node) {
 			if(!node->visible) return;
 			if(node->locked) return;
 
@@ -67,8 +70,9 @@ struct RectSelectAction : public InputAction{
 			CUdeviceptr cptr_splatmask = CURuntime::alloc("RectSelectUndoAction splatmask", requiredBytes);
 			//cuMemsetD8(cptr_splatmask, 0, requiredBytes);
 			editor->prog_gaussians_editing->launch("kernel_get_selectionmask", {&node->dmng.data, &cptr_splatmask}, node->dmng.data.count);
-			
-			currentUndoAction->splatmasks[node] = cptr_splatmask;
+
+			currentUndoAction->splatmasks[node.get()] = cptr_splatmask;
+			currentUndoAction->keepAlive.push_back(node);
 		});
 	}
 

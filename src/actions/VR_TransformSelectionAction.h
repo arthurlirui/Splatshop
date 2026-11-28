@@ -15,6 +15,9 @@ struct VR_TransformSelectionUndoAction : public Action{
 	// If numSelectedSplats >  0: Transform selected splats
 	int64_t numSelectedSplats = 0;
 	unordered_map<SNSplats*, mat4> transforms;
+	// Keep nodes alive so the raw-pointer keys above stay valid while this
+	// undo entry exists (nodes may be erased by merge/conversion/remote delete).
+	vector<shared_ptr<SNSplats>> keepAlive;
 
 	void undo(){
 		auto editor = SplatEditor::instance;
@@ -107,12 +110,13 @@ struct VR_TransformSelectionAction : public InputAction{
 
 					if(!currentUndoAction->transforms.contains(node.get())){
 						currentUndoAction->transforms[node.get()] = mat4(1.0f);
+						currentUndoAction->keepAlive.push_back(node);
 					}
 					currentUndoAction->transforms[node.get()] = delta * currentUndoAction->transforms[node.get()];
 				});
 			}else{
 				// Transform selected splats
-				scene.process<SNSplats>([&](SNSplats* node){
+				scene.process<SNSplats>([&](shared_ptr<SNSplats> node){
 					uint32_t first = 0;
 					uint32_t count = node->dmng.data.count;
 					bool onlySelected = true;
@@ -125,11 +129,12 @@ struct VR_TransformSelectionAction : public InputAction{
 						count
 					);
 
-					if(!currentUndoAction->transforms.contains(node)){
-						currentUndoAction->transforms[node] = mat4(1.0f);
+					if(!currentUndoAction->transforms.contains(node.get())){
+						currentUndoAction->transforms[node.get()] = mat4(1.0f);
+						currentUndoAction->keepAlive.push_back(node);
 					}
 
-					currentUndoAction->transforms[node] = delta * currentUndoAction->transforms[node];
+					currentUndoAction->transforms[node.get()] = delta * currentUndoAction->transforms[node.get()];
 				});
 			}
 		}

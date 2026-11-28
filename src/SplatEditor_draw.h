@@ -286,7 +286,7 @@ void dump_tile(ConcurrentTarget& target, uint32_t numTiles){
 			// float depth = stagedata.depth;
 			float depth = 16.0f * float(i) / float(numSplats);
 
-			vec2 imgpos = vec2(stagedata.imgPos_encoded) / 10.0f;
+			vec2 imgpos = vec2(stagedata.imgPos_encoded) / 4.0f;
 			uint8_t* rgba = (uint8_t*)&stagedata.color;
 
 			float x = imgpos.x;
@@ -469,8 +469,10 @@ void drawsplats_perspectiveCorrect_concurrent(
 		cuCtxSynchronize();
 		editor->prog_gaussians_rendering->launch("kernel_createTilefragmentArray_perspectivecorrect", argsCreatefragmentArray, target.numVisibleSplats, target.mainstream);
 		cuCtxSynchronize();
-		// TODO: shouldn't tileIDs be actual 16bit instead of 32bit uints where only the lower 16 bits are read?
-		GPUSorting::sort_16bitkey_32bitvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, target.mainstream);
+		// Sort by the FULL 32-bit tileID: the 16-bit variant only compares the
+		// low 16 bits, so at 4K with TILE_SIZE 8 (480*270 = 129'600 tiles) the
+		// upper-half tile IDs wrapped around and fragments interleaved wrongly.
+		GPUSorting::sort_32bit_keyvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, 0, 0, target.mainstream);
 	}
 
 	for(auto target : targets){
@@ -689,7 +691,9 @@ void drawsplats_3dgs_concurrent(
 		cuCtxSynchronize();
 		// The prefix sum is stored in-place in cptr_numTilefragments_ordered
 		CUdeviceptr cptr_prefixsum = target.virt_numTilefragments_splatwise_ordered->cptr;
-		GPUSorting::sort_16bitkey_32bitvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, target.mainstream);
+		// Full 32-bit sort: the 16-bit variant breaks above 65'536 tiles
+		// (~8K at TILE_SIZE 16, ~4K at TILE_SIZE 8).
+		GPUSorting::sort_32bit_keyvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, 0, 0, target.mainstream);
 	}
 
 	for(auto target : targets){
@@ -734,8 +738,11 @@ void drawsplats_3dgs_concurrent(
 				pointsInTileThreshold = 1'000'000;
 				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_solid", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
 			}else if(settings.enableSplatCulling){
+				// "kernel_render_gaussians_with_discard" no longer exists in
+				// gaussians_rendering.cu (removed during a refactor); launching
+				// it would exit() the editor. Keep only the lower
+				// pointsInTileThreshold effect of the culling setting.
 				pointsInTileThreshold = 10'000;
-				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_with_discard", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.mainstream});
 				editor->prog_gaussians_rendering->launch("kernel_render_gaussians", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
 			}else{
 				pointsInTileThreshold = 1'000'000;
@@ -945,7 +952,9 @@ void drawsplats_3dgs_concurrent_bandwidth(
 		cuCtxSynchronize();
 		// The prefix sum is stored in-place in cptr_numTilefragments_ordered
 		CUdeviceptr cptr_prefixsum = target.virt_numTilefragments_splatwise_ordered->cptr;
-		GPUSorting::sort_16bitkey_32bitvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, target.mainstream);
+		// Full 32-bit sort: the 16-bit variant breaks above 65'536 tiles
+		// (~8K at TILE_SIZE 16, ~4K at TILE_SIZE 8).
+		GPUSorting::sort_32bit_keyvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, 0, 0, target.mainstream);
 	}
 
 	for(auto target : targets){
@@ -987,8 +996,11 @@ void drawsplats_3dgs_concurrent_bandwidth(
 				pointsInTileThreshold = 1'000'000;
 				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_solid", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
 			}else if(settings.enableSplatCulling){
+				// "kernel_render_gaussians_with_discard" no longer exists in
+				// gaussians_rendering.cu (removed during a refactor); launching
+				// it would exit() the editor. Keep only the lower
+				// pointsInTileThreshold effect of the culling setting.
 				pointsInTileThreshold = 10'000;
-				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_with_discard", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.mainstream});
 				editor->prog_gaussians_rendering->launch("kernel_render_gaussians", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
 			}else{
 				pointsInTileThreshold = 1'000'000;
@@ -1189,7 +1201,9 @@ void drawsplats_3dgs_concurrent_fragintersections(
 		cuCtxSynchronize();
 		// The prefix sum is stored in-place in cptr_numTilefragments_ordered
 		CUdeviceptr cptr_prefixsum = target.virt_numTilefragments_splatwise_ordered->cptr;
-		GPUSorting::sort_16bitkey_32bitvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, target.mainstream);
+		// Full 32-bit sort: the 16-bit variant breaks above 65'536 tiles
+		// (~8K at TILE_SIZE 16, ~4K at TILE_SIZE 8).
+		GPUSorting::sort_32bit_keyvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, 0, 0, target.mainstream);
 	}
 
 	for(auto target : targets){
@@ -1234,8 +1248,11 @@ void drawsplats_3dgs_concurrent_fragintersections(
 				pointsInTileThreshold = 1'000'000;
 				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_solid", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
 			}else if(settings.enableSplatCulling){
+				// "kernel_render_gaussians_with_discard" no longer exists in
+				// gaussians_rendering.cu (removed during a refactor); launching
+				// it would exit() the editor. Keep only the lower
+				// pointsInTileThreshold effect of the culling setting.
 				pointsInTileThreshold = 10'000;
-				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_with_discard", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.mainstream});
 				editor->prog_gaussians_rendering->launch("kernel_render_gaussians", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
 			}else{
 				pointsInTileThreshold = 1'000'000;
@@ -1469,7 +1486,9 @@ void drawsplats_3dgs_concurrent_soa(
 		cuCtxSynchronize();
 		// The prefix sum is stored in-place in cptr_numTilefragments_ordered
 		CUdeviceptr cptr_prefixsum = target.virt_numTilefragments_splatwise_ordered->cptr;
-		GPUSorting::sort_16bitkey_32bitvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, target.mainstream);
+		// Full 32-bit sort: the 16-bit variant breaks above 65'536 tiles
+		// (~8K at TILE_SIZE 16, ~4K at TILE_SIZE 8).
+		GPUSorting::sort_32bit_keyvalue(target.numFragments, target.virt_tileIDs->cptr, target.virt_indices->cptr, 0, 0, target.mainstream);
 	}
 
 	{
@@ -1620,8 +1639,12 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 		CUevent cu_tilesComputed;
 		cuEventCreate(&cu_tilesComputed, CU_EVENT_DEFAULT);
 
-		int MAX_WIDTH = 4096;
-		int MAX_HEIGHT = 4096;
+		// Upper bound for the tile buffer. Windows larger than this would make
+		// kernel_computeTiles_method1 / the per-frame memset write past the
+		// allocation (corrupting adjacent device memory), so keep a generous
+		// cap: 8192px covers 8K; sizeof(Tile)=8B => 8MB per target.
+		int MAX_WIDTH = 8192;
+		int MAX_HEIGHT = 8192;
 		int tileSize = 8; // use smallest potential tile size to allocate enough memory for number of tiles
 		int MAX_TILES_X = MAX_WIDTH / tileSize;
 		int MAX_TILES_Y = MAX_HEIGHT / tileSize;

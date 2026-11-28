@@ -99,6 +99,14 @@ void SplatEditor::makePointCloudBAGUI(){
 						size_t(n) * sizeof(uint32_t), stream));
 					baNode->manager.data.min = src->manager.data.min;
 					baNode->manager.data.max = src->manager.data.max;
+
+					// The copies above are ASYNC on mainstream, and the source
+					// buffers are read by this frame's already-enqueued render
+					// kernels too. swapNode() below drops the last reference to
+					// the source node, whose CudaVirtualMemory is unmapped
+					// immediately — wait for the copies (and the in-flight
+					// readers) before destroying the source memory.
+					CURuntime::check(cuStreamSynchronize(stream));
 				}
 				editor->scene.swapNode(s, baNode);
 				editor->setSelectedNode(baNode.get());

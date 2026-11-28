@@ -90,6 +90,11 @@ struct K4aCapture::Impl {
 
     // Recording.
 #ifdef SPLATSHOP_HAS_K4ARECORD
+    // recordMutex closes the check-to-write window in the capture thread
+    // against stopRecording() closing the handle on the main thread;
+    // without it the thread can pass its recording/recordHandle checks and
+    // then call k4a_record_write_capture() on a freed handle (use-after-free).
+    mutable std::mutex     recordMutex;
     k4a_record_t           recordHandle = nullptr;
     std::atomic<bool>      recording{false};
     std::atomic<uint64_t>  recordedFrames{0};
@@ -779,13 +784,20 @@ bool K4aCapture::startRecording(const K4aRecordConfig& cfg) {
 }
 
 void K4aCapture::stopRecording() {
+#ifdef SPLATSHOP_HAS_K4ARECORD
     if (!impl->recording.load()) return;
-    impl->recording.store(false);
-    if (impl->recordHandle) {
-        k4a_record_close(impl->recordHandle);
-        impl->recordHandle = nullptr;
+    {
+        // Take recordMutex so an in-flight k4a_record_write_capture() on the
+        // capture thread finishes before we close the handle.
+        std::lock_guard<std::mutex> recLk(impl->recordMutex);
+        impl->recording.store(false);
+        if (impl->recordHandle) {
+            k4a_record_close(impl->recordHandle);
+            impl->recordHandle = nullptr;
+        }
     }
     println("K4a: recording stopped ({} frames).", impl->recordedFrames.load());
+#endif
 }
 
 bool K4aCapture::isRecording() const {
@@ -907,11 +919,16 @@ void K4aCapture::captureLoop() {
         // If recording, write the raw capture to the MKV file before
         // decomposing it (the recording API needs the full capture handle).
 #ifdef SPLATSHOP_HAS_K4ARECORD
-        if (impl.recording.load() && impl.recordHandle) {
-            if (k4a_record_write_capture(impl.recordHandle, capture) == K4A_RESULT_SUCCEEDED) {
-                impl.recordedFrames.fetch_add(1);
-            } else {
-                println("K4a: k4a_record_write_capture failed.");
+        {
+            // Hold recordMutex across check + write so stopRecording() cannot
+            // close the handle between the two (use-after-free).
+            std::lock_guard<std::mutex> recLk(impl.recordMutex);
+            if (impl.recording.load() && impl.recordHandle) {
+                if (k4a_record_write_capture(impl.recordHandle, capture) == K4A_RESULT_SUCCEEDED) {
+                    impl.recordedFrames.fetch_add(1);
+                } else {
+                    println("K4a: k4a_record_write_capture failed.");
+                }
             }
         }
 #endif

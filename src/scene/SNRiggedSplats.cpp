@@ -17,6 +17,10 @@ void RigAsset::allocDevice(int64_t numSplats) {
 		constexpr int floatsPerSplatPerBs = 10; // dpos(3)+drot(4)+dscale(3)
 		vm_blendshapeDeltas->commit(sizeof(float) * floatsPerSplatPerBs * blendshapeCount * numSplats, true);
 		cptr_blendshapeDeltas = vm_blendshapeDeltas->cptr;
+
+		vm_faceWeights = CURuntime::allocVirtual(format("rig face weights [{}]", "SNRiggedSplats"));
+		vm_faceWeights->commit(sizeof(float) * blendshapeCount, true);
+		cptr_faceWeights = vm_faceWeights->cptr;
 	}
 }
 
@@ -24,12 +28,15 @@ void RigAsset::freeDevice() {
 	CURuntime::free(vm_boneIndices);
 	CURuntime::free(vm_boneWeights);
 	CURuntime::free(vm_blendshapeDeltas);
+	CURuntime::free(vm_faceWeights);
 	vm_boneIndices = nullptr;
 	vm_boneWeights = nullptr;
 	vm_blendshapeDeltas = nullptr;
+	vm_faceWeights = nullptr;
 	cptr_boneIndices = 0;
 	cptr_boneWeights = 0;
 	cptr_blendshapeDeltas = 0;
+	cptr_faceWeights = 0;
 }
 
 void SNRiggedSplats::initRestAndRig(int64_t numSplats, int numJoints) {

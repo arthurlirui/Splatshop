@@ -148,7 +148,7 @@ void kernel_render_gaussians(
 			RasterizationData data;
 			data.dir1 = basisvector1 / dot(basisvector1, basisvector1);
 			data.dir2 = basisvector2 / dot(basisvector2, basisvector2);
-			data.imgpos = vec2(stageData.imgPos_encoded) / 10.0f;
+			data.imgpos = vec2(stageData.imgPos_encoded) / 4.0f; // see imgpos quantization note in gaussians_rendering.cu
 			data.depth = depth;
 			data.flags = stageData.flags;
 			data.colors = vec4{

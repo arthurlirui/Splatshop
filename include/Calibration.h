@@ -255,6 +255,7 @@ inline void to_json(nlohmann::json& j, const CameraParams& v) {
         {"temporalDiffScale",     v.temporalDiffScale},
         // Point cloud
         {"pointCloudUseDenoisedDepth", v.pointCloudUseDenoisedDepth},
+        {"pointCloudUseRawDenoisedDepth", v.pointCloudUseRawDenoisedDepth},
         {"pointCloudAlignMode",   static_cast<int>(v.pointCloudAlignMode)},
         // Depth distance filter
         {"depthDistFilterEnabled", v.depthDistFilterEnabled},
@@ -301,6 +302,7 @@ inline void from_json(const nlohmann::json& j, CameraParams& v) {
     v.temporalWeight        = j.value("temporalWeight",        -1.f);
     v.temporalDiffScale     = j.value("temporalDiffScale",     -1.f);
     v.pointCloudUseDenoisedDepth = j.value("pointCloudUseDenoisedDepth", true);
+    v.pointCloudUseRawDenoisedDepth = j.value("pointCloudUseRawDenoisedDepth", false);
     v.pointCloudAlignMode   = static_cast<AlignMode>(j.value("pointCloudAlignMode", 3));
     v.depthDistFilterEnabled = j.value("depthDistFilterEnabled", false);
     v.depthDistMinMm        = j.value("depthDistMinMm",        300.0f);

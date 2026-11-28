@@ -3,7 +3,9 @@
 #include "InputAction.h"
 
 struct UndoData{
-	SNSplats* node;
+	// shared_ptr keeps the node alive while this undo entry exists
+	// (nodes may be erased by merge/conversion/remote delete).
+	shared_ptr<SNSplats> node;
 	uint32_t splatcount;
 };
 
@@ -23,7 +25,7 @@ struct GizmoUndoAction : public Action{
 		}else{
 			for(auto undoData : undodatas){
 
-				SNSplats* node = undoData.node;
+				SNSplats* node = undoData.node.get();
 
 				SplatEditor* editor = SplatEditor::instance;
 
@@ -38,7 +40,7 @@ struct GizmoUndoAction : public Action{
 		}else{
 			for(auto undoData : undodatas){
 
-				SNSplats* node = undoData.node;
+				SNSplats* node = undoData.node.get();
 
 				SplatEditor* editor = SplatEditor::instance;
 
@@ -79,7 +81,7 @@ struct GizmoAction : public InputAction{
 		int32_t numSelectedSplats = editor->getNumSelectedSplats();
 		if(numSelectedSplats > 0){
 			// create splatmasks for undo action
-			editor->scene.process<SNSplats>([&](SNSplats* node){
+			editor->scene.process<SNSplats>([&](shared_ptr<SNSplats> node){
 				uint32_t requiredBits = node->dmng.data.count;
 				uint32_t requiredBytes = (requiredBits / 8) + 4;
 

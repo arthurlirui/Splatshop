@@ -39,11 +39,13 @@ struct Controller{
 	} previous;
 
 	bool isTriggerPressed(){
-		return state.ulButtonPressed == (1llu << k_EButton_SteamVR_Trigger) != 0;
+		// Bitwise test, NOT equality: equality only holds while the trigger is
+		// the SINGLE pressed button; trigger + grip/trackpad would read false.
+		return (state.ulButtonPressed & (1llu << k_EButton_SteamVR_Trigger)) != 0;
 	}
 
 	bool wasTriggerPressed(){
-		return previous.state.ulButtonPressed == (1llu << k_EButton_SteamVR_Trigger) != 0;
+		return (previous.state.ulButtonPressed & (1llu << k_EButton_SteamVR_Trigger)) != 0;
 	}
 
 	bool triggered(){
