@@ -868,6 +868,8 @@ static json cmd_scene_splats_sequence_status(const json&) {
 		{"loadedFrame", seq ? seq->currentFrame : -1},
 		{"frameCount", seq ? (int64_t)seq->framePaths.size() : 0},
 		{"lastError", seq ? seq->lastError : ""},
+		{"parsingFrame", seq ? seq->parsingFrame.load() : -1},
+		{"uploadingFrame", seq ? seq->uploadingFrame : -1},
 	};
 }
 

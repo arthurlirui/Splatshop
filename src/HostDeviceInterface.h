@@ -383,6 +383,12 @@ struct GaussianData{
 	bool visible = true;
 	bool locked = false;
 	bool writeDepth = true;
+	// 序列回放等「每帧整体替换 splat 数据」的节点设为 true：SH 颜色解析
+	// （color_resolved）不再按 10 帧摊销，而是每渲染帧全量重算。否则换帧后
+	// color_resolved 残留上一帧（或未初始化垃圾）的解析结果，表现为白色
+	// 不透明高斯球。摊销仅对「数据不变」的静态节点有意义（摊的是
+	// getHarmonics 的求值开销）。
+	bool resolveColorsEveryFrame = false;
 	int shDegree = 0;
 	int numSHCoefficients = 0;
 

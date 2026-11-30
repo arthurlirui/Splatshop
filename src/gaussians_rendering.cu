@@ -505,7 +505,8 @@ void kernel_stageSplats(
 	// WIP: SHs not yet robust under model and splat transformations
 	constexpr int updateOverXFrames = 10;
 	// if(false)
-	if(splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
+	if(model.resolveColorsEveryFrame
+		|| splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
 	if(!target.isRight)
 	if(model.shDegree > 0 ){
 		// if(splatIndex == 0) printf("model.numSHCoefficients: %d \n", model.numSHCoefficients);
@@ -859,7 +860,8 @@ void kernel_stageSplats_perspectivecorrect(
 
 	// WIP: SHs not yet robust under model and splat transformations
 	constexpr int updateOverXFrames = 10;
-	if (splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
+	if (model.resolveColorsEveryFrame
+		|| splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
 	if (model.shDegree > 0) {
 		int64_t offset = splatIndex * model.numSHCoefficients;
 		vec3* shs = (vec3*)(model.sphericalHarmonics + offset);

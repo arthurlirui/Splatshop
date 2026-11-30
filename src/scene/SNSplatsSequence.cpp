@@ -1,7 +1,7 @@
-﻿// SNSplatsSequence implementation.
+﻿// SNSplatsSequence implementation (async load + render concurrent).
 //
-// 主线程同步加载 + 一次性 HtoD 上传的 Lazy 策略。
-// 不依赖 LibTorch / 后台线程，与现有渲染管线零特殊分支。
+// 后台 CPU 线程解析 PLY，主线程 cuMemcpyHtoDAsync 上传到非阻塞流，
+// 与渲染并发。CUDA context 绑主线程，后台线程不碰 CUDA。
 
 #include "SNSplatsSequence.h"
 
@@ -17,8 +17,7 @@
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
-// 自然排序比较器：把字符串拆成「非数字段 / 数字段」序列，数字段按数值比较。
-// 例: "frame_2" < "frame_10"，但 "frame_2b" > "frame_2a"。
+// 自然排序比较器
 // ---------------------------------------------------------------------------
 static bool naturalLess(const std::string& a, const std::string& b) {
     static const std::regex numRe("(\\d+)|(\\D+)");
@@ -31,20 +30,17 @@ static bool naturalLess(const std::string& a, const std::string& b) {
         bool aNum = std::isdigit(static_cast<unsigned char>(sa[0]));
         bool bNum = std::isdigit(static_cast<unsigned char>(sb[0]));
         if (aNum && bNum) {
-            // 数值比较：去掉前导零后按数值；相等则回退到字典序以保持稳定排序。
             unsigned long long va = std::stoull(sa);
             unsigned long long vb = std::stoull(sb);
             if (va != vb) return va < vb;
             if (sa.size() != sb.size()) return sa.size() < sb.size();
             if (sa != sb) return sa < sb;
         } else if (aNum != bNum) {
-            // 数字段 < 非数字段（与常见 natural sort 行为一致）
             return aNum;
         } else {
             if (sa != sb) return sa < sb;
         }
     }
-    // 较短者居前
     return itA == end && itB != end;
 }
 
@@ -53,8 +49,7 @@ static bool naturalPathLess(const fs::path& a, const fs::path& b) {
 }
 
 // ---------------------------------------------------------------------------
-// 同步 PLY 加载：复用 GSPlyLoader 的解析逻辑，但在当前线程内完成
-// （GSPlyLoader::load 把解析 detach 到后台线程，不适合逐帧切换）。
+// 同步 PLY 解析（纯 CPU，可安全在后台线程运行）。
 // 返回的 Splats 满足 numSplatsLoaded == numSplats。
 // ---------------------------------------------------------------------------
 static shared_ptr<Splats> loadPlySync(const std::string& path) {
@@ -133,7 +128,7 @@ static shared_ptr<Splats> loadPlySync(const std::string& path) {
             splats->rotation->set(q.y, 16 * i +  8llu);
             splats->rotation->set(q.z, 16 * i + 12llu);
         }
-        { // COLOR (rgb16 + opacity16, interleaved 8 bytes/splat)
+        { // COLOR
             float r = buffer.get<float>(srcOffset + header.OFFSETS_DC + 0llu);
             float g = buffer.get<float>(srcOffset + header.OFFSETS_DC + 4llu);
             float b = buffer.get<float>(srcOffset + header.OFFSETS_DC + 8llu);
@@ -171,111 +166,338 @@ static shared_ptr<Splats> loadPlySync(const std::string& path) {
 // ===========================================================================
 
 SNSplatsSequence::SNSplatsSequence(std::string name)
-    : SNSplats(name)
+    : SNSplats(name), dmngShadow(name + "_shadow")
 {
-    // 与其它 SNSplats 一致：序列节点默认不写深度（由渲染管线决定）。
-    // dmng 在基类构造中已初始化空缓冲；首帧加载时由 replaceDeviceData() 提交。
+    // 创建非阻塞上传流 + 事件（disable timing 以降低开销）。
+    CUresult r1 = cuStreamCreate(&uploadStream, CU_STREAM_NON_BLOCKING);
+    CUresult r2 = cuEventCreate(&uploadEvent, CU_EVENT_DISABLE_TIMING);
+    if (r1 != CUDA_SUCCESS || r2 != CUDA_SUCCESS) {
+        println("SNSplatsSequence '{}': WARN failed to create async stream/event (r1={}, r2={}), "
+                "falling back to blocking behavior", name, (int)r1, (int)r2);
+        uploadStream = 0;
+        uploadEvent = 0;
+    }
 }
 
 SNSplatsSequence::~SNSplatsSequence() {
+    stopParseThread();
+    // 等待上传流排空，避免析构时 HtoD 还在飞。
+    if (uploadStream) {
+        cuStreamSynchronize(uploadStream);
+        cuStreamDestroy(uploadStream);
+    }
+    if (uploadEvent) cuEventDestroy(uploadEvent);
     println("Destroying SNSplatsSequence node '{}'", name);
 }
 
+void SNSplatsSequence::startParseThread() {
+    shutdown.store(false);
+    parseThread = std::thread([this]{ parseLoop(); });
+}
+
+void SNSplatsSequence::stopParseThread() {
+    shutdown.store(true);
+    nextParseFrame.store(-1);
+    cv.notify_all();
+    if (parseThread.joinable()) parseThread.join();
+}
+
+// ---------------------------------------------------------------------------
+// 后台线程主循环：等待 nextParseFrame，解析对应帧到空闲槽，置 ready。
+// ---------------------------------------------------------------------------
+void SNSplatsSequence::parseLoop() {
+    while (!shutdown.load()) {
+        int f = nextParseFrame.load();
+        if (f < 0 || f >= (int)framePaths.size()) {
+            // 无任务，等待。
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait_for(lk, std::chrono::milliseconds(50));
+            continue;
+        }
+
+        // 找空闲槽。
+        ParsedSlot* slot = findFreeSlot();
+        if (!slot) {
+            // 两槽都占用，等待主线程消费。
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait_for(lk, std::chrono::milliseconds(2));
+            continue;
+        }
+
+        // 认领这一帧（避免重复解析）。
+        int claimed = f;
+        nextParseFrame.store(-1);
+        parsingFrame.store(claimed);
+
+        // 解析。
+        const fs::path& path = framePaths[claimed];
+        std::string err;
+        shared_ptr<Splats> splats;
+        if (!fs::exists(path)) {
+            err = std::format("frame file not found: {}", path.string());
+        } else {
+            splats = loadPlySync(path.string());
+            if (!splats || splats->numSplatsLoaded != splats->numSplats || splats->numSplats <= 0) {
+                err = std::format("failed to parse frame {}: {}", claimed, path.filename().string());
+            }
+        }
+
+        // 写入槽。
+        slot->splats = splats;
+        slot->frameIndex = claimed;
+        slot->error = err;
+        slot->consumed = false;
+        slot->ready = true;
+        parsingFrame.store(-1);
+
+        // 通知主线程（虽然主线程是轮询，但 cv 唤醒可加快响应）。
+        cv.notify_all();
+    }
+}
+
+SNSplatsSequence::ParsedSlot* SNSplatsSequence::findFreeSlot() {
+    for (auto& s : slots) {
+        if (!s.ready || s.consumed) return &s;
+    }
+    return nullptr;
+}
+
+SNSplatsSequence::ParsedSlot* SNSplatsSequence::findReadySlot(int preferredFrame) {
+    // 严格匹配：只返回 frameIndex == preferredFrame 的就绪槽。
+    // 不能退回「任意就绪帧」——否则暂停/seek 后预取的 targetFrame+1 会被
+    // 上传并顶替 currentFrame，静止画面自动多跳一帧。
+    for (auto& s : slots) {
+        if (s.ready && !s.consumed && s.frameIndex == preferredFrame) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// setFrames: 装入路径，启动后台线程，请求解析首帧。立即返回。
+// ---------------------------------------------------------------------------
 bool SNSplatsSequence::setFrames(std::vector<fs::path> paths) {
     framePaths = std::move(paths);
     currentFrame = -1;
     targetFrame = 0;
     lastError.clear();
+    lastFailedFrame = -1;
+    uploadingFrame = -1;
+    pendingUploadFrame = -1;
 
     if (framePaths.empty()) {
         lastError = "empty sequence";
         return false;
     }
-    return loadFrame(0);
+
+    startParseThread();
+    nextParseFrame.store(0);
+    cv.notify_all();
+    return true;
 }
 
-bool SNSplatsSequence::loadFrame(int frameIndex) {
-    if (frameIndex < 0 || frameIndex >= (int)framePaths.size()) {
-        lastError = std::format("frame index {} out of range [0,{})", frameIndex, framePaths.size());
-        return false;
+// ---------------------------------------------------------------------------
+// 主线程每帧调用：驱动异步流水线。
+//   1. 若有上传在飞，轮询 event；完成则切换 currentFrame。
+//   2. 若无上传在飞，且有就绪的 ParsedSlot，发起异步上传。
+//   3. 若无上传在飞且无就绪槽，请求后台解析 targetFrame（预取）。
+// ---------------------------------------------------------------------------
+void SNSplatsSequence::updateFrame() {
+    if (framePaths.empty()) return;
+
+    // 1. 轮询在飞的上传。
+    if (uploadingFrame >= 0 && uploadEvent) {
+        pollUpload();
     }
 
-    const fs::path& path = framePaths[frameIndex];
-    if (!fs::exists(path)) {
-        lastError = std::format("frame file not found: {}", path.string());
-        return false;
+    // 2. 无上传在飞时，消费就绪槽。
+    if (uploadingFrame < 0) {
+        // 先淘汰过期预取：用户 seek 到远处后，槽里残留的旧预取帧永远不会
+        // 被 target 命中，占着环形缓冲会饿死解析线程。只保留 target 和
+        // target+1（后者是连续播放的预取目标）。
+        for (auto& s : slots) {
+            if (s.ready && !s.consumed
+                && s.frameIndex != targetFrame
+                && s.frameIndex != targetFrame + 1) {
+                s.consumed = true;
+                s.ready = false;
+                s.splats.reset();
+                cv.notify_all();
+            }
+        }
+
+        // 只消费 targetFrame 的就绪槽；预取帧留在 CPU 槽等播放推进。
+        ParsedSlot* slot = findReadySlot(targetFrame);
+        if (slot) {
+            if (!slot->error.empty()) {
+                // 解析失败：记录错误，标记槽已消费，不发起上传。
+                lastError = slot->error;
+                lastFailedFrame = slot->frameIndex;
+                slot->consumed = true;
+                slot->ready = false;
+                slot->splats.reset();
+            } else {
+                beginUpload(slot->splats, slot->frameIndex);
+                slot->consumed = true;
+                slot->ready = false;
+                // 不能在这里释放 CPU 缓冲！cuMemcpyHtoDAsync 还在飞，源内存
+                // 必须存活到 event 完成。所有权转移到 inFlightSplats，由
+                // pollUpload() 在上传确认完成后释放。提前释放会让后台解析
+                // 线程复用该内存，污染在飞拷贝（垃圾 splat 数据）。
+                inFlightSplats = std::move(slot->splats);
+            }
+            cv.notify_all(); // 唤醒后台线程填新槽
+        }
     }
 
-    auto splats = loadPlySync(path.string());
-    if (!splats || splats->numSplatsLoaded != splats->numSplats || splats->numSplats <= 0) {
-        lastError = std::format("failed to parse frame {}: {}", frameIndex, path.filename().string());
-        return false;
+    // 3. 预取：若后台线程空闲且无在飞上传，请求解析 targetFrame（或 +1）。
+    if (parsingFrame.load() < 0 && nextParseFrame.load() < 0 && uploadingFrame < 0) {
+        // 选择要解析的帧：优先 targetFrame（若尚未就绪/未消费），
+        // 否则预取 targetFrame+1。
+        int want = targetFrame;
+        if (want >= 0 && want < (int)framePaths.size()) {
+            // 检查是否已有就绪/在飞的 want 帧。
+            bool alreadyHave = false;
+            for (auto& s : slots) {
+                if ((s.ready && !s.consumed && s.frameIndex == want) ||
+                    (uploadingFrame == want) || (pendingUploadFrame == want) ||
+                    (currentFrame == want)) {
+                    alreadyHave = true;
+                    break;
+                }
+            }
+            if (!alreadyHave && want != lastFailedFrame) {
+                nextParseFrame.store(want);
+                cv.notify_all();
+            } else if (alreadyHave) {
+                // 预取下一帧。
+                int next = want + 1;
+                if (next < (int)framePaths.size() && next != lastFailedFrame) {
+                    bool haveNext = false;
+                    for (auto& s : slots) {
+                        if ((s.ready && !s.consumed && s.frameIndex == next) ||
+                            (uploadingFrame == next) || (pendingUploadFrame == next)) {
+                            haveNext = true;
+                            break;
+                        }
+                    }
+                    if (!haveNext) {
+                        nextParseFrame.store(next);
+                        cv.notify_all();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 主线程：把 CPU Splats 异步上传到 dmng。
+// 先同步 commit（可能重映射虚拟地址），再用 cuMemcpyHtoDAsync 到 uploadStream，
+// record uploadEvent。uploadingFrame 标记在飞帧。
+// ---------------------------------------------------------------------------
+bool SNSplatsSequence::beginUpload(const std::shared_ptr<Splats>& splats, int frameIndex) {
+    // 上传到 dmngShadow（不碰 dmng，避免与并发渲染撕裂）。
+    // 完成后 pollUpload() 会把 dmng 与 dmngShadow 整体交换，下一帧渲染读新数据。
+    auto& gd = dmngShadow.data;
+    int64_t N = splats->numSplats;
+
+    gd.numSHCoefficients = splats->numSHCoefficients;
+    gd.shDegree = splats->shDegree;
+
+    // commit 是同步的（可能分配物理内存/重映射虚拟地址），必须在主线程做。
+    dmngShadow.commit(N);
+    gd = dmngShadow.data;
+    gd.numSHCoefficients = splats->numSHCoefficients;
+    gd.shDegree = splats->shDegree;
+
+    CUstream stream = uploadStream ? uploadStream : CU_STREAM_PER_THREAD;
+
+    CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)gd.position,
+        splats->position->ptr, sizeof(*gd.position) * N, stream));
+    CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)gd.scale,
+        splats->scale->ptr, sizeof(*gd.scale) * N, stream));
+    CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)gd.quaternion,
+        splats->rotation->ptr, sizeof(*gd.quaternion) * N, stream));
+    CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)gd.color,
+        splats->color->ptr, sizeof(*gd.color) * N, stream));
+
+    if (gd.shDegree > 0 && splats->SHs) {
+        int64_t shBytesPerSplat = gd.numSHCoefficients * sizeof(float);
+        CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)gd.sphericalHarmonics,
+            splats->SHs->ptr, shBytesPerSplat * N, stream));
     }
 
-    replaceDeviceData(splats);
-    currentFrame = frameIndex;
+    // 清零 flags（新映射页不保证清零，垃圾 DELETED 位会错误剔除 splat）。
+    CURuntime::check(cuMemsetD32Async((CUdeviceptr)gd.flags, 0, N, stream));
+
+    if (uploadEvent) {
+        CURuntime::check(cuEventRecord(uploadEvent, stream));
+    }
+
+    // 记录 shadow 的帧元数据（交换后这些会出现在 dmng 上）。
+    gd.count = N;
+    gd.numUploaded = N;
+
+    // AABB 直接写主节点的 aabb（渲染 AABB 与具体哪份缓冲无关）。
+    aabb.min = splats->min;
+    aabb.max = splats->max;
+
+    uploadingFrame = frameIndex;
+    pendingUploadFrame = frameIndex;
     lastError.clear();
     return true;
 }
 
-void SNSplatsSequence::replaceDeviceData(const shared_ptr<Splats>& splats) {
-    auto& gd = dmng.data;
-    int64_t N = splats->numSplats;
+// ---------------------------------------------------------------------------
+// 主线程：检查 uploadEvent 是否完成。完成则交换 dmng <-> dmngShadow，
+// currentFrame 切换到该帧。交换后 shadow 变成旧帧缓冲（供下一轮上传复用）。
+// ---------------------------------------------------------------------------
+void SNSplatsSequence::pollUpload() {
+    if (uploadingFrame < 0) return;
 
-    // SH 配置必须在 commit 前写入，因为 commit() 用 numSHCoefficients 计算
-    // SH 缓冲的物理内存大小（SplatsManagement.h:93）。帧间 SH 配置变化时
-    // commit() 会自然扩容 / 重新映射虚拟地址。
-    gd.numSHCoefficients = splats->numSHCoefficients;
-    gd.shDegree = splats->shDegree;
-
-    // commit 处理 N 增大（必要时重新映射虚拟地址范围）并刷新各 vm->cptr。
-    // 之后必须重新读 dmng.data，因为 commit 可能改了底层虚拟地址。
-    dmng.commit(N);
-    gd = dmng.data;
-    gd.numSHCoefficients = splats->numSHCoefficients;
-    gd.shDegree = splats->shDegree;
-
-    CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.position,
-        splats->position->ptr, sizeof(*gd.position) * N));
-    CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.scale,
-        splats->scale->ptr, sizeof(*gd.scale) * N));
-    CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.quaternion,
-        splats->rotation->ptr, sizeof(*gd.quaternion) * N));
-    CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.color,
-        splats->color->ptr, sizeof(*gd.color) * N));
-
-    if (gd.shDegree > 0 && splats->SHs) {
-        int64_t shBytesPerSplat = gd.numSHCoefficients * sizeof(float);
-        CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.sphericalHarmonics,
-            splats->SHs->ptr, shBytesPerSplat * N));
+    bool done;
+    if (uploadEvent) {
+        done = (cuEventQuery(uploadEvent) == CUDA_SUCCESS);
+    } else {
+        cuStreamSynchronize(uploadStream ? uploadStream : CU_STREAM_PER_THREAD);
+        done = true;
     }
 
-    gd.count = N;
-    gd.numUploaded = N;
+    if (!done) return; // 仍在飞，下一帧再查。
 
-    // 整帧替换后必须清零 flags：上一帧的选择/删除标志不能带到下一帧，且
-    // commit() 新映射的物理页内容不保证清零，垃圾 FLAGS_DELETED 位会让
-    // 随机 splat 被渲染剔除。
-    CURuntime::check(cuMemsetD32((CUdeviceptr)gd.flags, 0, N));
+    // 保存当前 dmng 上与「数据缓冲」无关的渲染状态字段——交换后要把它们
+    // 恢复到新 dmng（来自 shadow 的默认值会把这些重置，导致 writeDepth /
+    // visible / transform 错乱）。min/max/count/numUploaded/SH 配置随帧走，
+    // 不复制。
+    GaussianData& oldActive = dmng.data;
+    bool saveWriteDepth = oldActive.writeDepth;
+    bool saveVisible    = oldActive.visible;
+    bool saveLocked     = oldActive.locked;
+    mat4 saveTransform  = oldActive.transform;
 
-    // 序列节点的 AABB 取当前帧；transform 不变，所以渲染时世界 AABB
-    // 由 Scene::updateTransformations() 自然计算。
-    aabb.min = splats->min;
-    aabb.max = splats->max;
-}
+    // 交换 dmng 与 dmngShadow。交换后 dmng 持有刚上传的新帧数据，
+    // 渲染管线读取 dmng.data 即得新帧。GaussianDataManager 的成员都是
+    // shared_ptr / 值类型，std::swap 安全（不涉及 CUDA context 调用）。
+    std::swap(dmng, dmngShadow);
 
-void SNSplatsSequence::updateFrame() {
-    if (framePaths.empty()) return;
-    if (targetFrame == currentFrame) return;
-    // 同一帧加载失败后不要在每个渲染帧上重试（损坏帧的全量解析会卡死主线程，
-    // 播放也会停摆）。只在 targetFrame 变化（播放推进或用户再次 seek）时重试。
-    if (targetFrame == lastFailedFrame) return;
-    // 静默加载新帧。失败时 lastError 已被 loadFrame 设置，UI 会显示。
-    if(loadFrame(targetFrame)){
-        lastFailedFrame = -1;
-    }else{
-        lastFailedFrame = targetFrame;
-    }
+    // 恢复渲染状态字段。
+    dmng.data.writeDepth = saveWriteDepth;
+    dmng.data.visible    = saveVisible;
+    dmng.data.locked     = saveLocked;
+    dmng.data.transform  = saveTransform;
+
+    // 序列节点每帧整体换数据：SH 解析（color_resolved）必须每帧全量重算，
+    // 不能用内核默认的 10 帧摊销——否则换帧后残留垃圾/过期解析结果，
+    // 表现为白色不透明高斯球。
+    dmng.data.resolveColorsEveryFrame = true;
+    // 异步拷贝已确认完成，在飞的 CPU 源缓冲可以安全释放了。
+    inFlightSplats.reset();
+
+    currentFrame = uploadingFrame;
+    uploadingFrame = -1;
+    pendingUploadFrame = -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +508,6 @@ SNSplatsSequence::discoverFrames(const std::string& dirOrPattern, bool naturalSo
     std::vector<fs::path> result;
 
     fs::path p(dirOrPattern);
-    // 处理 glob 模式：拆出父目录与文件名模式。
     fs::path dir;
     std::string pattern;
     bool isGlob = p.filename().string().find('*') != std::string::npos;
@@ -298,7 +519,6 @@ SNSplatsSequence::discoverFrames(const std::string& dirOrPattern, bool naturalSo
         dir = p;
         pattern = "*.ply";
     } else {
-        // 既非目录也非 glob：当作单文件。
         if (fs::exists(p)) result.push_back(p);
         return result;
     }
@@ -309,7 +529,6 @@ SNSplatsSequence::discoverFrames(const std::string& dirOrPattern, bool naturalSo
         return result;
     }
 
-    // 把 glob '*' 转为 std::regex (".*")，'?' 转为 "."。
     std::string reStr;
     for (char c : pattern) {
         switch (c) {
