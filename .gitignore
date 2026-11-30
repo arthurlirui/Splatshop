@@ -147,3 +147,15 @@ libs/OrbbecSDK_K4A_Wrapper_v2.0.12_windows_202605090937.zip
 .zcode/
 Log/OrbbecSDK.log.txt
 /Log
+
+# dev_scripts: test/automation scripts are tracked; runtime artifacts are not
+dev_scripts/__pycache__/
+dev_scripts/frames/
+dev_scripts/test_captures/
+dev_scripts/demo_video/
+dev_scripts/consistency_check/
+dev_scripts/sh_fix_check/
+dev_scripts/node_ids.json
+dev_scripts/*.png
+dev_scripts/*.jpg
+dev_scripts/*.mp4
